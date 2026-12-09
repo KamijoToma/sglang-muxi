@@ -1,3 +1,5 @@
+> **MetaX / HPCC (`Mars X203`) Maintained Fork**: This `sglang-muxi` branch adds MetaX X203 backend support (`PyHCCL` CUDA Graph, `QSA`/`GDN`/`MoE` Triton optimizations, Qwen4-35B-A3B Day-0 serving, and opt-in online `W8A16` MoE quantization) on top of upstream `sgl-project/sglang`. See **[README_MUXI.md](README_MUXI.md)** for setup, launch recipes, and benchmark results.
+
 # SGLang: Fast inference for LLMs and multimodal models
 
 <p align="center" id="sglangtop">
