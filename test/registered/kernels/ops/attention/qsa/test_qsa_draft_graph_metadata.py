@@ -126,10 +126,7 @@ class TestQSADraftGraphMetadata(unittest.TestCase):
         )
 
         args = prepare_draft_graph_metadata(got_metas, req_to_token, self.pool)
-        if non_contiguous_page_table:
-            self.assertIsNone(args[1])
-        else:
-            self.assertIsNotNone(args[1])
+        self.assertIsNotNone(args[1])
 
         launch_draft_graph_metadata(
             args, seq_lens, req_pool_indices, bs, num_padding
@@ -182,13 +179,41 @@ class TestQSADraftGraphMetadata(unittest.TestCase):
             state_dtype=torch.int32,
         )
 
-    def test_non_contiguous_fallback_path(self) -> None:
-        self._run_and_compare(
-            steps=3,
+    def test_rejects_non_contiguous_cross_device_and_mismatched_dtype(self) -> None:
+        req_to_token = torch.zeros((4, 1024), dtype=torch.int32, device=self.device)
+        m_nc = _make_metadata(
             bs=4,
             max_pages=32,
-            num_padding=1,
+            ratio=self.ratio,
+            device=self.device,
             non_contiguous_page_table=True,
+        )
+        with self.assertRaisesRegex(ValueError, "must be contiguous"):
+            prepare_draft_graph_metadata((m_nc,), req_to_token, self.pool)
+
+        m_cpu = _make_metadata(bs=4, max_pages=8, ratio=self.ratio, device=self.device)
+        m_cpu.sequence_lengths = m_cpu.sequence_lengths.cpu()
+        with self.assertRaisesRegex(ValueError, "device"):
+            prepare_draft_graph_metadata((m_cpu,), req_to_token, self.pool)
+
+        m0 = _make_metadata(
+            bs=4, max_pages=8, ratio=self.ratio, device=self.device, state_dtype=torch.int64
+        )
+        m1 = _make_metadata(
+            bs=4, max_pages=8, ratio=self.ratio, device=self.device, state_dtype=torch.int32
+        )
+        with self.assertRaisesRegex(ValueError, "dtype"):
+            prepare_draft_graph_metadata((m0, m1), req_to_token, self.pool)
+
+        # Empty metadata sequence should prepare cleanly and return no-op on launch
+        empty_args = prepare_draft_graph_metadata((), req_to_token, self.pool)
+        self.assertIsNone(empty_args[1])
+        launch_draft_graph_metadata(
+            empty_args,
+            torch.empty((0,), dtype=torch.int32, device=self.device),
+            torch.empty((0,), dtype=torch.int32, device=self.device),
+            0,
+            0,
         )
 
     def test_zero_batch_size_noop(self) -> None:

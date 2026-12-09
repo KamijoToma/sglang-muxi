@@ -325,24 +325,38 @@ def prepare_draft_graph_metadata(metadata, req_to_token, pool):
         )
         for m in metadata
     )
-    can_use_ptr_table = len(buffers) > 0 and all(
-        t.device == req_to_token.device
-        and t.is_contiguous()
-        and (
-            (t.dtype in (torch.int32, torch.int64) and t.dtype == buffers[0][6].dtype)
-            if j == 6
-            else t.dtype == torch.int32
-        )
-        for step_bufs in buffers
-        for j, t in enumerate(step_bufs)
-    )
-    if can_use_ptr_table:
+    if buffers:
+        expected_state_dtype = buffers[0][6].dtype
+        for step, step_bufs in enumerate(buffers):
+            for j, t in enumerate(step_bufs):
+                if t.device != req_to_token.device:
+                    raise ValueError(
+                        f"Draft graph metadata buffer ({step}, {j}) device {t.device} "
+                        f"does not match req_to_token device {req_to_token.device}"
+                    )
+                if not t.is_contiguous():
+                    raise ValueError(
+                        f"Draft graph metadata buffer ({step}, {j}) must be contiguous"
+                    )
+                if j == 6:
+                    if (
+                        t.dtype not in (torch.int32, torch.int64)
+                        or t.dtype != expected_state_dtype
+                    ):
+                        raise ValueError(
+                            f"Draft graph state slot buffer ({step}, {j}) dtype {t.dtype} "
+                            f"must be int32/int64 and match step 0 dtype {expected_state_dtype}"
+                        )
+                elif t.dtype != torch.int32:
+                    raise ValueError(
+                        f"Draft graph metadata buffer ({step}, {j}) dtype {t.dtype} must be int32"
+                    )
         ptr_table = torch.tensor(
             [[t.data_ptr() for t in step_bufs] for step_bufs in buffers],
             dtype=torch.int64,
             device=req_to_token.device,
         )
-        state_is_i64 = buffers[0][6].dtype == torch.int64
+        state_is_i64 = expected_state_dtype == torch.int64
     else:
         ptr_table = None
         state_is_i64 = False
@@ -374,50 +388,22 @@ def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_paddin
         ratio,
         full_page,
     ) = args
-    if bs == 0 or not buffers:
+    if bs == 0 or not buffers or ptr_table is None:
         return
     clamped_padding = max(0, min(int(num_padding or 0), bs))
-    if ptr_table is not None:
-        _qsa_draft_graph_metadata_kernel[
-            (bs, triton.cdiv(max_pages, 128), len(buffers))
-        ](
-            ptr_table,
-            seq_lens,
-            req_pool_indices,
-            req_to_token,
-            row_stride,
-            bs,
-            clamped_padding,
-            max_pages,
-            ratio,
-            full_page,
-            state_is_i64,
-            num_warps=1,
-        )
-        return
-    for step, buf in enumerate(buffers):
-        _qsa_graph_row_metadata_kernel[(bs, triton.cdiv(max_pages, 128))](
-            buf[0],
-            buf[1],
-            buf[2],
-            buf[3],
-            buf[4],
-            buf[5],
-            buf[6],
-            buf[7],
-            req_to_token,
-            row_stride,
-            max_pages,
-            ratio,
-            full_page,
-            128,
-            seq_lens,
-            req_pool_indices,
-            buf[8],
-            bs,
-            clamped_padding,
-            extend_len=0,
-            seq_offset=step + 1,
-            MODE=0,
-            num_warps=1,
-        )
+    _qsa_draft_graph_metadata_kernel[
+        (bs, triton.cdiv(max_pages, 128), len(buffers))
+    ](
+        ptr_table,
+        seq_lens,
+        req_pool_indices,
+        req_to_token,
+        row_stride,
+        bs,
+        clamped_padding,
+        max_pages,
+        ratio,
+        full_page,
+        state_is_i64,
+        num_warps=1,
+    )
