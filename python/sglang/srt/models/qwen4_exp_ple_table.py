@@ -43,6 +43,8 @@ from typing import Optional, Sequence
 
 import torch
 
+from sglang.srt.utils.device import is_metax
+
 from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
@@ -246,7 +248,7 @@ def allocate_ple_host_table(
             f"unknown PLE offload backend {backend!r}; choose from {PLE_OFFLOAD_BACKENDS}"
         )
     if backend == "pinned":
-        if torch.version.cuda is not None:
+        if torch.version.cuda is not None and not is_metax():
             return _alloc_cuda_host_table(tuple(shape), dtype)
         return torch.empty(tuple(shape), dtype=dtype, device="cpu", pin_memory=True)
 
