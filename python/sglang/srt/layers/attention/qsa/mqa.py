@@ -7,7 +7,15 @@ from typing import Optional
 
 import torch
 
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None
+    tl = None
+
 from sglang.srt.utils.device import (
+    is_metax,
     is_gfx95_supported,
     is_gfx942_supported,
     is_hip,
@@ -15,6 +23,7 @@ from sglang.srt.utils.device import (
 )
 
 _is_npu = is_npu()
+_is_metax = is_metax()
 
 try:
     import flashinfer.comm  # noqa: F401
@@ -736,6 +745,173 @@ def qsa_mqa_prefill_relative(
     )
 
 
+
+
+_TRITON_DECODE_CTAS_PER_ROW_LEVELS = (1, 4, 16, 32, 64)
+
+
+def _triton_decode_ctas_per_row(rows: int, device: torch.device) -> int:
+    wanted = max(1, (2 * _num_sms(device.index or 0)) // max(rows, 1))
+    for level in _TRITON_DECODE_CTAS_PER_ROW_LEVELS:
+        if level >= wanted:
+            return level
+    return _TRITON_DECODE_CTAS_PER_ROW_LEVELS[-1]
+
+
+if triton is not None:
+
+    @triton.jit
+    def _triton_qsa_mqa_decode_kernel(
+        q_ptr,
+        k_cache_ptr,
+        page_table_ptr,
+        context_lens_ptr,
+        logits_ptr,
+        inv_scale,
+        max_model_len,
+        max_pages,
+        min_scored_len,
+        sq0,
+        sq1,
+        sq2,
+        sk0,
+        sk1,
+        sk3,
+        spt0,
+        spt1,
+        sl0,
+        sl1,
+        HEADS: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        PAGE_SIZE: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        BLOCK_P: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        NUM_CTAS_PER_ROW: tl.constexpr,
+    ):
+        b = tl.program_id(0).to(tl.int64)
+        cta_id = tl.program_id(1)
+        ctx_len = tl.load(context_lens_ptr + b)
+        if ctx_len <= min_scored_len:
+            return
+        limit_len = tl.minimum(ctx_len, max_model_len)
+        num_pages_row = tl.minimum((limit_len + PAGE_SIZE - 1) // PAGE_SIZE, max_pages)
+        if cta_id >= num_pages_row:
+            return
+
+        offs_d = tl.arange(0, BLOCK_D)
+        offs_h = tl.arange(0, BLOCK_H)
+        q_mask = (offs_d[:, None] < HEAD_DIM) & (offs_h[None, :] < HEADS)
+        q_t = tl.load(
+            q_ptr + b * sq0 + offs_h[None, :] * sq1 + offs_d[:, None] * sq2,
+            mask=q_mask,
+            other=0.0,
+        )
+
+        offs_p = tl.arange(0, BLOCK_P)
+        k_mask = (offs_p[:, None] < PAGE_SIZE) & (offs_d[None, :] < HEAD_DIM)
+        valid_p = offs_p < PAGE_SIZE
+
+        p = cta_id
+        while p < num_pages_row:
+            page_id = tl.load(page_table_ptr + b * spt0 + p * spt1).to(tl.int64)
+            page_id = tl.maximum(page_id, 0)
+            k_tile = tl.load(
+                k_cache_ptr + page_id * sk0 + offs_p[:, None] * sk1 + offs_d[None, :] * sk3,
+                mask=k_mask,
+                other=0.0,
+            ).to(q_t.dtype)
+            scores = tl.dot(k_tile, q_t)
+            scores = tl.maximum(scores, 0.0)
+            reduced = tl.sum(scores, axis=1) * inv_scale
+            pos = p * PAGE_SIZE + offs_p
+            valid_pos = pos < limit_len
+            store_mask = valid_p & valid_pos
+            tl.store(logits_ptr + b * sl0 + pos * sl1, reduced, mask=store_mask)
+            p += NUM_CTAS_PER_ROW
+
+
+def triton_qsa_mqa_decode(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    context_lens: torch.Tensor,
+    max_model_len: int,
+    score_scale: Optional[float] = None,
+    *,
+    min_scored_len: int = 0,
+) -> torch.Tensor:
+    """Pure Triton paged QSA decode MQA kernel (CUDA-Graph safe, zero host sync)."""
+    if triton is None:
+        raise RuntimeError("Triton is unavailable")
+    _validate_decode_inputs(q, k_cache, page_table, context_lens)
+    batch, heads, head_dim = q.shape
+    page_size = int(k_cache.shape[1])
+    if min_scored_len > 0:
+        logits = torch.empty(
+            (batch, max_model_len), dtype=torch.float32, device=q.device
+        )
+    else:
+        logits = torch.full(
+            (batch, max_model_len),
+            -float("inf"),
+            dtype=torch.float32,
+            device=q.device,
+        )
+    if batch == 0 or max_model_len == 0 or page_table.shape[1] == 0:
+        return logits
+
+    scoring_dtype = _scoring_dtype(q, k_cache)
+    q_kernel = q if q.dtype == scoring_dtype else q.to(scoring_dtype)
+    pt = (
+        page_table
+        if page_table.device == q.device and page_table.dtype == torch.int32
+        else page_table.to(device=q.device, dtype=torch.int32)
+    )
+    cl = (
+        context_lens
+        if context_lens.device == q.device and context_lens.dtype == torch.int32
+        else context_lens.to(device=q.device, dtype=torch.int32)
+    )
+    ctas_per_row = _triton_decode_ctas_per_row(batch, q.device)
+    block_h = max(16, triton.next_power_of_2(heads))
+    block_p = max(16, triton.next_power_of_2(page_size))
+    block_d = max(16, triton.next_power_of_2(head_dim))
+    inv_scale = 1.0 / float(score_scale or math.sqrt(head_dim))
+
+    _triton_qsa_mqa_decode_kernel[(batch, ctas_per_row)](
+        q_kernel,
+        k_cache,
+        pt,
+        cl,
+        logits,
+        inv_scale,
+        int(max_model_len),
+        int(pt.shape[1]),
+        int(min_scored_len),
+        q_kernel.stride(0),
+        q_kernel.stride(1),
+        q_kernel.stride(2),
+        k_cache.stride(0),
+        k_cache.stride(1),
+        k_cache.stride(3),
+        pt.stride(0),
+        pt.stride(1),
+        logits.stride(0),
+        logits.stride(1),
+        HEADS=heads,
+        HEAD_DIM=head_dim,
+        PAGE_SIZE=page_size,
+        BLOCK_H=block_h,
+        BLOCK_P=block_p,
+        BLOCK_D=block_d,
+        NUM_CTAS_PER_ROW=ctas_per_row,
+        num_warps=4,
+        num_stages=1,
+    )
+    return logits
+
+
 def qsa_mqa_decode(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -762,6 +938,16 @@ def qsa_mqa_decode(
             score_scale,
             min_scored_len=min_scored_len,
         )
+    if q.is_cuda and _is_metax and triton is not None:
+        return triton_qsa_mqa_decode(
+            q,
+            k_cache,
+            page_table,
+            context_lens,
+            max_model_len,
+            score_scale,
+            min_scored_len=min_scored_len,
+        )
     return torch_qsa_mqa_decode(
         q, k_cache, page_table, context_lens, max_model_len, score_scale
     )
@@ -778,4 +964,5 @@ __all__ = [
     "torch_qsa_mqa_decode",
     "torch_qsa_mqa_prefill",
     "torch_qsa_mqa_prefill_relative",
+    "triton_qsa_mqa_decode",
 ]

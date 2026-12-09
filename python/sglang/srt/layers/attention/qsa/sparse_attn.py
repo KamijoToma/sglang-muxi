@@ -3,6 +3,10 @@
 from typing import Optional
 
 import torch
+
+from sglang.srt.utils.device import is_metax
+
+_is_metax = is_metax()
 import triton
 import triton.language as tl
 
@@ -24,6 +28,9 @@ _L20_CONFIGS = [
 
 
 def _get_best_config(total_q: int):
+    if _is_metax:
+        # HPCC arch80 has 64 KiB shared memory per block.
+        return (32, 4, 1)
     if is_batch_invariant_mode_enabled():
         return (32, 4, 2)
     table = _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
@@ -434,26 +441,293 @@ def sparse_gqa_fwd_interface_triton_ck(
     return out
 
 
-def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale):
-    """Run one packed sparse-attention row per request without a host sync.
 
-    Reuses the chunk-prefill kernel at a fixed query length of one, so graph
-    capture never hits the ``.item()`` that the general interface needs to
-    derive ``max_q``.
-    """
+
+@triton.jit
+def _sparse_gqa_decode_splitk_stage1(
+    q,
+    k,
+    v,
+    out,
+    mid_out,
+    mid_lse,
+    indices,
+    cu_q,
+    cu_k,
+    kv_lens,
+    scale,
+    topk,
+    sq_m: tl.constexpr,
+    sq_h: tl.constexpr,
+    sq_d: tl.constexpr,
+    sk_n: tl.constexpr,
+    sk_h: tl.constexpr,
+    sk_d: tl.constexpr,
+    sv_n: tl.constexpr,
+    sv_h: tl.constexpr,
+    sv_d: tl.constexpr,
+    so_m: tl.constexpr,
+    so_h: tl.constexpr,
+    so_d: tl.constexpr,
+    smo_b: tl.constexpr,
+    smo_h: tl.constexpr,
+    smo_s: tl.constexpr,
+    smo_d: tl.constexpr,
+    slse_b: tl.constexpr,
+    slse_h: tl.constexpr,
+    slse_s: tl.constexpr,
+    si_m: tl.constexpr,
+    si_g: tl.constexpr,
+    si_n: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+    SINGLE_STAGE: tl.constexpr,
+):
+    split_id = tl.program_id(0)
+    batch_group = tl.program_id(1)
+    group = batch_group % NUM_KV_HEADS
+    batch = batch_group // NUM_KV_HEADS
+
+    q_start = tl.load(cu_q + batch).to(tl.int64)
+    q_end = tl.load(cu_q + batch + 1).to(tl.int64)
+    if q_start >= q_end:
+        return
+
+    offs_h = tl.arange(0, BLOCK_M)
+    h_mask = offs_h < GROUP_SIZE
+    head_start = group * GROUP_SIZE
+
+    kv_len = tl.load(kv_lens + batch).to(tl.int64)
+    row_topk = tl.maximum(tl.minimum(topk, kv_len), 0)
+    num_tiles = (row_topk + BLOCK_N - 1) // BLOCK_N
+    tiles_per_split = (num_tiles + NUM_SPLITS - 1) // NUM_SPLITS
+    tile_start = split_id * tiles_per_split
+    tile_end = tl.minimum(tile_start + tiles_per_split, num_tiles)
+
+    offs_d = tl.arange(0, BLOCK_D)
+    d_mask = offs_d < HEAD_DIM
+    q_mask = h_mask[:, None] & d_mask[None, :]
+
+    if tile_start >= tile_end:
+        if SINGLE_STAGE:
+            tl.store(
+                out
+                + q_start * so_m
+                + (head_start + offs_h[:, None]) * so_h
+                + offs_d[None, :] * so_d,
+                tl.zeros([BLOCK_M, BLOCK_D], dtype=out.dtype.element_ty),
+                mask=q_mask,
+            )
+        else:
+            tl.store(
+                mid_lse + batch * slse_b + (head_start + offs_h) * slse_h + split_id * slse_s,
+                tl.full([BLOCK_M], -float("inf"), tl.float32),
+                mask=h_mask,
+            )
+        return
+
+    k_start = tl.load(cu_k + batch).to(tl.int64)
+    q_values = tl.load(
+        q + q_start * sq_m + (head_start + offs_h[:, None]) * sq_h + offs_d[None, :] * sq_d,
+        mask=q_mask,
+        other=0.0,
+    )
+    q_values = (q_values * scale * 1.4426950408).to(q_values.dtype)
+
+    k_base = k + k_start * sk_n + group * sk_h
+    v_base = v + k_start * sv_n + group * sv_h
+    idx_row = indices + q_start * si_m + group * si_g
+
+    max_value = tl.full([BLOCK_M], -float("inf"), tl.float32)
+    normalizer = tl.zeros([BLOCK_M], tl.float32)
+    accumulator = tl.zeros([BLOCK_M, BLOCK_D], tl.float32)
+    offs_n = tl.arange(0, BLOCK_N)
+
+    for tile in range(tile_start, tile_end):
+        current = tile * BLOCK_N + offs_n
+        token = tl.load(idx_row + current * si_n, mask=current < row_topk, other=-1)
+        valid = token >= 0
+        kv_mask = valid[:, None] & d_mask[None, :]
+        # Coalesced [BLOCK_N, BLOCK_D] loads on both K and V avoid 32x strided cache-line waste.
+        keys = tl.load(
+            k_base + token[:, None] * sk_n + offs_d[None, :] * sk_d,
+            mask=kv_mask,
+            other=0.0,
+        ).to(q_values.dtype)
+        values = tl.load(
+            v_base + token[:, None] * sv_n + offs_d[None, :] * sv_d,
+            mask=kv_mask,
+            other=0.0,
+        ).to(q_values.dtype)
+        scores = tl.where(valid[None, :], tl.dot(q_values, tl.trans(keys)), -float("inf"))
+        next_max = tl.maximum(max_value, tl.max(scores, 1))
+        has_prev = max_value > -float("inf")
+        alpha = tl.where(has_prev, tl.math.exp2(max_value - next_max), 0.0)
+        has_cur = next_max > -float("inf")
+        probabilities = tl.where(
+            has_cur[:, None], tl.math.exp2(scores - next_max[:, None]), 0.0
+        )
+        accumulator = tl.dot(
+            probabilities.to(values.dtype), values, accumulator * alpha[:, None]
+        )
+        normalizer = normalizer * alpha + tl.sum(probabilities, 1)
+        max_value = next_max
+
+    has_valid = normalizer > 0.0
+    safe_norm = tl.where(has_valid, normalizer, 1.0)
+    out_split = tl.where(has_valid[:, None], accumulator / safe_norm[:, None], 0.0)
+
+    if SINGLE_STAGE:
+        tl.store(
+            out
+            + q_start * so_m
+            + (head_start + offs_h[:, None]) * so_h
+            + offs_d[None, :] * so_d,
+            out_split.to(out.dtype.element_ty),
+            mask=q_mask,
+        )
+    else:
+        lse_split = tl.where(has_valid, max_value + tl.math.log2(safe_norm), -float("inf"))
+        tl.store(
+            mid_lse + batch * slse_b + (head_start + offs_h) * slse_h + split_id * slse_s,
+            lse_split,
+            mask=h_mask,
+        )
+        tl.store(
+            mid_out
+            + batch * smo_b
+            + (head_start + offs_h[:, None]) * smo_h
+            + split_id * smo_s
+            + offs_d[None, :] * smo_d,
+            out_split,
+            mask=q_mask,
+        )
+
+
+@triton.jit
+def _sparse_gqa_decode_splitk_stage2(
+    mid_out,
+    mid_lse,
+    out,
+    cu_q,
+    smo_b,
+    smo_h,
+    smo_s,
+    smo_d,
+    slse_b,
+    slse_h,
+    slse_s,
+    so_m,
+    so_h,
+    so_d,
+    NUM_SPLITS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    batch = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
+    q_start = tl.load(cu_q + batch).to(tl.int64)
+    q_end = tl.load(cu_q + batch + 1).to(tl.int64)
+    if q_start >= q_end:
+        return
+
+    offs_s = tl.arange(0, NUM_SPLITS)
+    lse = tl.load(mid_lse + batch * slse_b + head * slse_h + offs_s * slse_s)
+    global_max = tl.max(lse, axis=0)
+    valid_s = lse > -float("inf")
+    weights = tl.where(valid_s, tl.math.exp2(lse - global_max), 0.0)
+    sum_w = tl.sum(weights, axis=0)
+    has_any = (global_max > -float("inf")) & (sum_w > 0.0)
+    safe_sum_w = tl.where(has_any, sum_w, 1.0)
+    norm_w = tl.where(valid_s, weights / safe_sum_w, 0.0)
+
+    offs_d = tl.arange(0, BLOCK_D)
+    d_mask = offs_d < HEAD_DIM
+    load_mask = valid_s[:, None] & d_mask[None, :]
+    mid_o = tl.load(
+        mid_out
+        + batch * smo_b
+        + head * smo_h
+        + offs_s[:, None] * smo_s
+        + offs_d[None, :] * smo_d,
+        mask=load_mask,
+        other=0.0,
+    )
+    final_o = tl.sum(mid_o * norm_w[:, None], axis=0)
+    tl.store(
+        out + q_start * so_m + head * so_h + offs_d * so_d,
+        final_o.to(out.dtype.element_ty),
+        mask=d_mask,
+    )
+
+
+def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale):
+    """Two-stage Split-K FlashDecoding for packed sparse attention (CUDA-Graph safe)."""
 
     k, v = k.contiguous(), v.contiguous()
     total_q, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[1]
     group_size = num_q_heads // num_kv_heads
-    block_m = max(16, triton.next_power_of_2(group_size))
-    block_n, warps, stages = _get_best_config(total_q)
+    batch = cu_q.shape[0] - 1
     out = torch.empty_like(q)
-    _sparse_gqa_chunk_prefill[(1, (cu_q.shape[0] - 1) * num_kv_heads)](
+    if batch <= 0 or total_q == 0:
+        return out
+
+    block_m = max(16, triton.next_power_of_2(group_size))
+    block_d = max(16, triton.next_power_of_2(head_dim))
+    rows = batch * num_kv_heads
+    if _is_metax:
+        block_n = 16
+        warps = 4
+        stages = 2 if rows >= 64 else 1
+        if rows <= 2:
+            num_splits = 64
+        elif rows <= 8:
+            num_splits = 16
+        elif rows <= 32:
+            num_splits = 4
+        elif rows <= 64:
+            num_splits = 8
+        elif rows <= 128:
+            num_splits = 4
+        else:
+            num_splits = 2
+    else:
+        block_n, warps, stages = _get_best_config(total_q)
+        num_splits = 32 if rows <= 8 else 16
+
+    single_stage = num_splits == 1
+    if single_stage:
+        mid_out = out
+        mid_lse = out
+        smo_strides = (out.stride(0), out.stride(1), 0, 0)
+        slse_strides = (out.stride(0), out.stride(1), 0)
+    else:
+        mid_out = torch.empty(
+            (batch, num_q_heads, num_splits, head_dim),
+            dtype=torch.float32,
+            device=q.device,
+        )
+        mid_lse = torch.empty(
+            (batch, num_q_heads, num_splits),
+            dtype=torch.float32,
+            device=q.device,
+        )
+        smo_strides = mid_out.stride()
+        slse_strides = mid_lse.stride()
+
+    _sparse_gqa_decode_splitk_stage1[(num_splits, rows)](
         q,
         k,
         v,
         out,
+        mid_out,
+        mid_lse,
         indices,
         cu_q,
         cu_k,
@@ -472,6 +746,8 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
         out.stride(0),
         out.stride(1),
         out.stride(2),
+        *smo_strides,
+        *slse_strides,
         indices.stride(0),
         indices.stride(1) if indices.ndim == 3 else 0,
         indices.stride(2) if indices.ndim == 3 else indices.stride(1),
@@ -480,10 +756,34 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         HEAD_DIM=head_dim,
-        SLOT_INDICES=False,
+        BLOCK_D=block_d,
+        NUM_SPLITS=num_splits,
+        SINGLE_STAGE=single_stage,
         num_warps=warps,
         num_stages=stages,
     )
+    if not single_stage:
+        _sparse_gqa_decode_splitk_stage2[(batch, num_q_heads)](
+            mid_out,
+            mid_lse,
+            out,
+            cu_q,
+            mid_out.stride(0),
+            mid_out.stride(1),
+            mid_out.stride(2),
+            mid_out.stride(3),
+            mid_lse.stride(0),
+            mid_lse.stride(1),
+            mid_lse.stride(2),
+            out.stride(0),
+            out.stride(1),
+            out.stride(2),
+            NUM_SPLITS=num_splits,
+            HEAD_DIM=head_dim,
+            BLOCK_D=block_d,
+            num_warps=4,
+            num_stages=1,
+        )
     return out
 
 

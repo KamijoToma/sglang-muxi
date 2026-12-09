@@ -372,9 +372,32 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         and (HV, V, K) == (12, 128, 128)
         and torch.cuda.get_device_capability(mixed_qkv.device)[0] == 10
     )
-    BV = min(triton.next_power_of_2(V), 8 if use_small_value_tile else 32)
-    num_stages = 3
-    num_warps = 1
+    if "+mars" in torch.__version__:
+        # MetaX X203 tuned schedule across bf16/fp32 SSM state and decode batch sizes.
+        if initial_state.dtype == torch.bfloat16:
+            if B <= 4:
+                BV = min(triton.next_power_of_2(V), 8)
+                num_stages, num_warps = 1, 1
+            elif B <= 16:
+                BV = min(triton.next_power_of_2(V), 32)
+                num_stages, num_warps = 3, 1
+            else:
+                BV = min(triton.next_power_of_2(V), 16)
+                num_stages, num_warps = 2, 1
+        else:
+            if B <= 4:
+                BV = min(triton.next_power_of_2(V), 16)
+                num_stages, num_warps = 3, 4
+            elif B >= 256:
+                BV = min(triton.next_power_of_2(V), 8)
+                num_stages, num_warps = 1, 1
+            else:
+                BV = min(triton.next_power_of_2(V), 32)
+                num_stages, num_warps = 2, 4
+    else:
+        BV = min(triton.next_power_of_2(V), 8 if use_small_value_tile else 32)
+        num_stages = 3
+        num_warps = 1
 
     stride_mixed_qkv_tok = mixed_qkv.stride(0)
     stride_a_tok = a.stride(0)

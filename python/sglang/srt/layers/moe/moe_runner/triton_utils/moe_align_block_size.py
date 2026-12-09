@@ -4,9 +4,10 @@ from typing import Tuple
 
 import torch
 import triton
+import triton.language as tl
 
 from sglang.srt.environ import envs
-from sglang.srt.utils import is_cuda, is_hip, is_musa, is_xpu
+from sglang.srt.utils import is_metax, is_cuda, is_hip, is_musa, is_xpu
 
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 
@@ -27,6 +28,152 @@ if _is_cuda:
 # Where the CUDA kernel's own small-batch single-block path stops: its
 # per-thread histogram costs 4 * (buckets + 1) ** 2 bytes of shared memory.
 _CUDA_SMALL_BATCH_MAX_BUCKETS = 64
+
+
+@triton.jit
+def _moe_align_count_rank_kernel(
+    topk_ids_ptr,
+    counts_ptr,
+    ranks_ptr,
+    num_experts,
+    numel,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < numel
+    eid = tl.load(topk_ids_ptr + offs, mask=mask, other=-1).to(tl.int32)
+    valid = (eid >= 0) & (eid < num_experts)
+    bucket = tl.where(valid, eid + 1, 0)
+    rank = tl.atomic_add(counts_ptr + bucket, 1, mask=mask)
+    tl.store(ranks_ptr + offs, rank, mask=mask)
+
+
+@triton.jit
+def _moe_align_cumsum_kernel(
+    counts_ptr,
+    offsets_ptr,
+    num_tokens_post_pad_ptr,
+    num_buckets,
+    block_size,
+    E_PAD: tl.constexpr,
+):
+    offs = tl.arange(0, E_PAD)
+    mask = offs < num_buckets
+    cnt = tl.load(counts_ptr + offs, mask=mask, other=0)
+    blocks = tl.where(mask, (cnt + block_size - 1) // block_size, 0)
+    padded = blocks * block_size
+    cum = tl.cumsum(padded, axis=0)
+    off = cum - padded
+    tl.store(offsets_ptr + offs, off, mask=mask)
+    total = tl.sum(padded, axis=0)
+    tl.store(num_tokens_post_pad_ptr, total)
+
+
+@triton.jit
+def _moe_align_fill_expert_and_pad_kernel(
+    counts_ptr,
+    offsets_ptr,
+    expert_ids_ptr,
+    sorted_ids_ptr,
+    block_size,
+    numel,
+    BLOCK_PAD: tl.constexpr,
+):
+    b = tl.program_id(0)
+    cnt = tl.load(counts_ptr + b)
+    if cnt == 0:
+        return
+    off = tl.load(offsets_ptr + b)
+    blocks = (cnt + block_size - 1) // block_size
+    padded = blocks * block_size
+    eid = b - 1
+    b_start = off // block_size
+    for i in range(0, blocks):
+        tl.store(expert_ids_ptr + b_start + i, eid)
+    pad_cnt = padded - cnt
+    if pad_cnt > 0:
+        offs_p = tl.arange(0, BLOCK_PAD)
+        tl.store(
+            sorted_ids_ptr + off + cnt + offs_p,
+            numel,
+            mask=offs_p < pad_cnt,
+        )
+
+
+@triton.jit
+def _moe_align_scatter_kernel(
+    topk_ids_ptr,
+    ranks_ptr,
+    offsets_ptr,
+    sorted_ids_ptr,
+    num_experts,
+    numel,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < numel
+    eid = tl.load(topk_ids_ptr + offs, mask=mask, other=-1).to(tl.int32)
+    valid = (eid >= 0) & (eid < num_experts)
+    bucket = tl.where(valid, eid + 1, 0)
+    r = tl.load(ranks_ptr + offs, mask=mask, other=0)
+    base = tl.load(offsets_ptr + bucket, mask=mask, other=0)
+    tl.store(sorted_ids_ptr + base + r, offs.to(tl.int32), mask=mask)
+
+
+def moe_align_block_size_triton_mars(
+    topk_ids: torch.Tensor,
+    num_experts: int,
+    block_size: int,
+    sorted_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_pad: torch.Tensor,
+    cumsum_buffer: torch.Tensor,
+) -> None:
+    """Pure-Triton, zero-host-sync, CUDA-Graph-safe moe_align_block_size for Mars."""
+    dev = topk_ids.device
+    numel = topk_ids.numel()
+    num_buckets = num_experts + 1
+    counts = torch.zeros((num_buckets,), dtype=torch.int32, device=dev)
+    offsets = cumsum_buffer[:num_buckets]
+    if numel > 0:
+        ranks = torch.empty((numel,), dtype=torch.int32, device=dev)
+        grid = (triton.cdiv(numel, 256),)
+        _moe_align_count_rank_kernel[grid](
+            topk_ids,
+            counts,
+            ranks,
+            num_experts,
+            numel,
+            BLOCK=256,
+        )
+    e_pad = triton.next_power_of_2(max(num_buckets, 2))
+    _moe_align_cumsum_kernel[(1,)](
+        counts,
+        offsets,
+        num_tokens_post_pad,
+        num_buckets,
+        block_size,
+        E_PAD=e_pad,
+    )
+    if numel > 0:
+        _moe_align_fill_expert_and_pad_kernel[(num_buckets,)](
+            counts,
+            offsets,
+            expert_ids,
+            sorted_ids,
+            block_size,
+            numel,
+            BLOCK_PAD=triton.next_power_of_2(max(block_size, 2)),
+        )
+        _moe_align_scatter_kernel[grid](
+            topk_ids,
+            ranks,
+            offsets,
+            sorted_ids,
+            num_experts,
+            numel,
+            BLOCK=256,
+        )
 
 
 def moe_align_block_size(
@@ -187,6 +334,33 @@ def moe_align_block_size(
             pad_expert_ids=pad_expert_ids,
         )
     # ===== END TO BE REFACTORED ====
+    elif is_metax() and not ignore_invalid_expert:
+        if num_experts + 1 <= 4096:
+            moe_align_block_size_triton_mars(
+                topk_ids,
+                num_experts,
+                block_size,
+                sorted_ids,
+                expert_ids,
+                num_tokens_post_pad,
+                cumsum_buffer,
+            )
+            return sorted_ids, expert_ids, num_tokens_post_pad
+        from sglang.srt.rocm_muse_spark.muse_moe_triton import (
+            moe_align_block_size_torch,
+        )
+
+        valid_ids = torch.where(
+            (topk_ids >= 0) & (topk_ids < num_experts), topk_ids, -1
+        )
+        s_ids, b_ids, n_pad = moe_align_block_size_torch(
+            valid_ids, num_experts + 1, -1, block_size
+        )
+        return (
+            s_ids[:max_num_tokens_padded],
+            b_ids[:max_num_m_blocks] - 1,
+            n_pad,
+        )
     else:
         sgl_moe_align_block_size(
             topk_ids,
