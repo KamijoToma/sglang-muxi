@@ -14,12 +14,12 @@
 
 2. **Qwen4-Exp Day-0 Model & Tool/Reasoning Serving**:
    - Ported `Qwen4ExpForConditionalGeneration` (30 GDN layers + 10 QSA layers, 256-expert MoE, HyperConnection, PLE N-gram offload, Hybrid GDN+QSA RadixCache, and `NEXTN` MTP speculative decoding) aligned with upstream PR `#55182`.
-   - Built-in `qwen4` XML parallel tool-call detector (`qwen4_detector.py`) and thinking parser (`reasoning_parser.py`).
+   - Built-in `qwen4` XML parallel tool-call detector (`qwen4_detector.py`) and thinking parser (`reasoning_parser.py`), with `serving_chat.py` preserving special-token delimiters (`</think>`) for `qwen4` so OpenAI `/v1/chat/completions` cleanly separates `reasoning_content` and `content` across both streaming and non-streaming clients.
 
 3. **MetaX X203 Triton Kernels & Tuned Configs**:
    - **QSA Coalesced Sparse Decode (`sparse_attn.py`)**: Symmetric `[BLOCK_N, BLOCK_D]` contiguous K/V loads + `tl.trans(keys)`, `tl.constexpr` strides, Mars `num_splits` schedule, and `SINGLE_STAGE` bypass (`0.587 ms` / `10` layers at `B=1, L=1907`).
    - **QSA MQA (`mqa.py`) & GPU-Vectorized TopK (`fast_topk.py`)**: CUDA-Graph-safe `fast_topk` without host `.tolist()` synchronization + Triton MQA decode.
-   - **Pure-Triton `moe_align_block_size` (`moe_align_block_size.py`) & `Mars_03` MoE Configs**: Eliminates PyTorch fallback stalls and bundles tuned BF16 & W8A16 configs under `python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_0_0/`.
+   - **Pure-Triton `moe_align_block_size` (`moe_align_block_size.py`), `Mars_03` MoE Configs, and Sparse CUDA Graph Schedule (`cuda_graph_hook.py`)**: Eliminates PyTorch alignment fallbacks, bundles tuned BF16 & W8A16 configs under `python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_0_0/`, and defaults MetaX decode CUDA graph capture to sparse powers of two (`1, 2, 4, ..., max_bs`), cutting resident HPCC threads per rank by **64%** (`1,727 -> 622`) and eliminating 64-vCPU container CFS throttling (`71% -> 0%`).
    - **GDN Decode Schedule (`fused_recurrent.py`)**: Batch-adaptive `(BV, num_warps, num_stages)` schedule (`1.08–1.26×` in BF16 and `1.47–1.99×` in FP32 across 30 GDN layers).
 
 4. **Opt-In Online W8A16 MoE Quantization (`SGLANG_MARS_ONLINE_MOE_QUANT=w8a16`)**:
@@ -94,7 +94,32 @@ HIP_VISIBLE_DEVICES=0,1 python3 -m sglang.launch_server \
   --host 0.0.0.0 --port 30000
 ```
 
-### 3. Production Tips
+### 3. Long-Context Coding-Agent Serving (`10K–200K+`, W8A16)
+
+For real long-context tool-calling coding agents, reserve activation memory headroom alongside `W8A16` so chunked prefill inside `Qwen4ExpPLEGroupedNorm` never hits fragmentation/activation OOM:
+
+```bash
+SGLANG_MARS_ONLINE_MOE_QUANT=w8a16 \
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+CUDA_VISIBLE_DEVICES=0,1 HIP_VISIBLE_DEVICES=0,1 python3 -m sglang.launch_server \
+  --model-path /path/to/Qwen4-35B-A3B \
+  --chat-template /path/to/Qwen4-35B-A3B/tokenizer-compat/chat_template.jinja \
+  --trust-remote-code --language-model-only \
+  --dtype bfloat16 --kv-cache-dtype bfloat16 --mamba-ssm-dtype bfloat16 \
+  --tp-size 2 --mem-fraction-static 0.78 \
+  --chunked-prefill-size 4096 --max-prefill-tokens 8192 \
+  --cuda-graph-backend-decode full --cuda-graph-backend-prefill disabled \
+  --cuda-graph-bs-decode 1 2 4 8 16 32 64 128 204 \
+  --max-mamba-cache-size 1024 --max-running-requests 256 \
+  --enforce-disable-flashinfer-allreduce-fusion \
+  --ple-offload-embedding \
+  --reasoning-parser qwen4 --tool-call-parser qwen4 \
+  --host 0.0.0.0 --port 30000
+```
+
+### 4. Production Tips
+- **Avoid HPCC thread-explosion CFS throttling**: MetaX HPCC spawns ~51 persistent threads per captured CUDA graph; capturing 30 dense graphs hits container 64-vCPU CFS limits (`71%` throttled idle time). `sglang-muxi` now defaults MetaX decode graphs to sparse powers of two (`~6–9` graphs), cutting capture time **3.94×** (`187.3s -> 47.5s`) and restoring single-stream 10K decode from `20.2` to **`61.4 tok/s`** while keeping `bs=204` headroom.
+- **Long-prompt activation headroom**: `--mem-fraction-static 0.78` + `--chunked-prefill-size 4096 --max-prefill-tokens 8192` + `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` leaves **`~10.8 GB`** free GPU memory after CUDA graph capture (vs `1.85 GB` at `0.88`) while still allocating **`1,151,680` KV tokens** under W8A16 (`200K` context uses only `17%` of the pool).
 - **Mixed prefill/decode latency isolation**: add `--enable-mixed-chunk` to keep worst-case inter-token latency under `1 s` (`968.8 ms` at `C=32` vs `17.2–18.6 s` without mixed chunking).
 - **Zero host pinned-RAM dependence**: use `--tp-size 4 --no-ple-offload-embedding` (`27.12 GB` weights/GPU including HBM PLE + `1.12M` KV tokens).
 
@@ -114,10 +139,24 @@ Workload: short prompts (`18–34` in / `128` out) and `bfcl` (`1,907` in / `128
 | `TP=4` HBM PLE (`Wave 2`) | 4 | `27.12 GB` / `1.12M` tok | `61.57 tok/s` | `295.46` (E2E @ `C=32 cold`) | Prefill up to `4.5K tok/s`; zero host PLE |
 | `DP=4 × TP=2` (`P1-A`) | 8 | `4×` independent pools | — | **`3,235.84 tok/s`** (`B_tot=512`) | Host Python scheduler contention bound |
 
+### Incremental Coding-Agent Context Scaling (`10K -> 200K`, `TP=2` W8A16 + 9 Sparse Graphs)
+
+Multi-turn tool-calling agent session (`chunked_prefill_size=4096`, `1,151,680` total KV tokens, streaming `/v1/chat/completions`, `256` output tokens per turn):
+
+| Stage | Turn | Prompt Tokens | RadixCache Prefix Hit | New Tokens | `TTFT` | Effective Prefill | Single-Stream Decode | `ITL P50` | KV Pool / VRAM (`MiB`) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **10K** | `append` | `10,250` | `576` (`5.6%`) | `9,674` | `5.63 s` | **`1,718.8 tok/s`** | **`61.36 tok/s`** | `16.63 ms` | `1%` / `54,442` |
+| **10K** | `followup` | `10,410` | **`10,240` (`98.4%`)** | `170` | `0.49 s` | — | **`61.22 tok/s`** | `16.37 ms` | `1%` / `54,444` |
+| **50K** | `append` | `50,663` | `10,496` (`20.7%`) | `40,167` | `21.07 s` | **`1,906.0 tok/s`** | **`55.68 tok/s`** | `18.04 ms` | `4%` / `55,244` |
+| **50K** | `followup` | `50,953` | **`50,688` (`99.5%`)** | `265` | `0.80 s` | — | **`56.52 tok/s`** | `18.01 ms` | `4%` / `55,244` |
+| **100K** | `append` | `99,885` | `50,944` (`51.0%`) | `48,941` | `26.77 s` | **`1,828.1 tok/s`** | **`49.96 tok/s`** | `19.66 ms` | `9%` / `55,246` |
+| **100K** | `followup` | `100,177` | **`100,096` (`99.9%`)** | `81` | `0.58 s` | — | **`50.82 tok/s`** | `19.40 ms` | `9%` / `55,246` |
+| **200K** | `append` | `199,466` | `100,160` (`50.2%`) | `99,306` | `58.25 s` | **`1,704.9 tok/s`** | **`42.32 tok/s`** | `23.51 ms` | `17%` / `55,266` |
+| **200K** | `followup` | `199,758` | **`199,680` (`99.96%`)** | `78` | **`0.61 s`** | — | **`42.72 tok/s`** | `23.64 ms` | **`17%`** / `55,266` |
+
 ---
 
 ## Known Limitations
 
 - `--cuda-graph-backend-prefill disabled` is required because `PrefillCudaGraphRunner` imports `sgl_kernel.weak_ref_tensor` (not yet built on HPCC); this also blocks multi-node/multi-rank `--attn-dp-size + --ep-size` init.
-- `--speculative-num-steps >= 2` currently raises `AttributeError: 'tuple' object has no attribute 'dtype'` in Mars Triton `3.0.0` at `qsa/graph_metadata.py:launch_draft_graph_metadata` (`steps=1` runs cleanly).
 - Native FP8 GEMM (`tl.dot` on `float8_e4m3fn`) is unsupported by Mars Triton `3.0.0` LLVM lowering.
