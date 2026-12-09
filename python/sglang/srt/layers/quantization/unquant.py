@@ -1277,6 +1277,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         # Set by process_weights_after_loading when w13 rows are permuted to
         # interleave gate/up for the fused swiglu up-GEMM epilogue.
         self.w13_swiglu_interleaved = False
+        self._mars_online_quant_mode = ""
 
     def create_weights(
         self,
@@ -1419,6 +1420,27 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             # clobber a subclass that attached a quantized kernel instead.
             layer.w13_kernel.process_weights_after_loading(layer, "w13")
             layer.w2_kernel.process_weights_after_loading(layer, "w2")
+
+        mars_quant = os.environ.get("SGLANG_MARS_ONLINE_MOE_QUANT", "").strip().lower()
+        if mars_quant == "w8a16" and self.get_moe_runner_backend(layer) == MoeRunnerBackend.TRITON and not self.with_bias:
+            w13_bf16 = layer.w13_weight.data
+            w13_scale = (w13_bf16.float().abs().amax(dim=-1).clamp(min=1e-8) / 127.0).contiguous()
+            w13_q = torch.round(w13_bf16.float() / w13_scale.unsqueeze(-1)).clamp(-127, 127).to(torch.int8).contiguous()
+            layer.w13_weight = torch.nn.Parameter(w13_q, requires_grad=False)
+            layer.register_parameter("w13_weight_scale", torch.nn.Parameter(w13_scale, requires_grad=False))
+            del w13_bf16
+
+            w2_bf16 = layer.w2_weight.data
+            w2_scale = (w2_bf16.float().abs().amax(dim=-1).clamp(min=1e-8) / 127.0).contiguous()
+            w2_q = torch.round(w2_bf16.float() / w2_scale.unsqueeze(-1)).clamp(-127, 127).to(torch.int8).contiguous()
+            layer.w2_weight = torch.nn.Parameter(w2_q, requires_grad=False)
+            layer.register_parameter("w2_weight_scale", torch.nn.Parameter(w2_scale, requires_grad=False))
+            del w2_bf16
+
+            torch.cuda.empty_cache()
+            self._mars_online_quant_mode = "w8a16"
+            logger.info_once("Enabled opt-in MetaX Mars online W8A16 per-channel MoE quantization.")
+            return
 
         self._maybe_interleave_w13_for_fused_swiglu(layer)
         from sglang.srt.layers.moe.gluon_backend import prepare_gluon_moe_weights
@@ -1828,11 +1850,15 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 )
                 return self._aiter_runner.run(dispatch_output, quant_info)
 
+            is_mars_w8a16 = self._mars_online_quant_mode == "w8a16"
             quant_info = TritonMoeQuantInfo(
                 w13_weight=layer.w13_weight,
                 w2_weight=layer.w2_weight,
                 b13=getattr(layer, "w13_weight_bias", None),
                 b2=getattr(layer, "w2_weight_bias", None),
+                use_int8_w8a16=is_mars_w8a16,
+                w13_scale=getattr(layer, "w13_weight_scale", None) if is_mars_w8a16 else None,
+                w2_scale=getattr(layer, "w2_weight_scale", None) if is_mars_w8a16 else None,
                 fuse_swiglu_interleaved=self.w13_swiglu_interleaved,
             )
             return self.runner.run(dispatch_output, quant_info)
