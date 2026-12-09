@@ -598,10 +598,21 @@ def generate_decode_cuda_graph_batch_sizes(server_args: Any, max_bs: int):
     Generate the list of batch sizes for CUDA graph capture based on max_bs.
     This integrates the logic from cuda_graph_runner.py.
     """
+    from sglang.srt.utils.device import is_metax
+
     cfg = resolving_view(server_args)
     # Handle disable_cuda_graph_padding as the first condition for both spec and non-spec
     if cfg.disable_cuda_graph_padding:
         capture_bs = list(range(1, max_bs + 1))
+    elif is_metax():
+        # MetaX HPCC spawns ~51 persistent runtime threads per captured CUDA graph;
+        # sparse powers of two avoid CFS CPU throttling on multi-graph captures
+        # while honoring explicit --cuda-graph-bs-decode and covering max_bs.
+        capture_bs = []
+        bs = 1
+        while bs <= max_bs:
+            capture_bs.append(bs)
+            bs *= 2
     elif cfg.speculative_algorithm is None:
         # Normal case:
         capture_bs = (
