@@ -35,9 +35,10 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
 from sglang.srt.utils import is_npu
-from sglang.srt.utils.device import is_gfx95_supported
+from sglang.srt.utils.device import is_metax, is_gfx95_supported
 
 _is_npu = is_npu()
+_is_metax = is_metax()
 
 # Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
 # top-k is per row, so tiling rows does not change the selection.
@@ -136,6 +137,7 @@ class QSAIndexer(MultiPlatformOp):
         """Whether the fused indexer-prep kernels support this configuration."""
         return (
             not _is_npu
+            and not _is_metax
             and tensor.is_cuda
             and tensor.dtype in (torch.bfloat16, torch.float16)
             and self.index_head_dim in (64, 128, 256)

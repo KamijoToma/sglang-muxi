@@ -1,7 +1,6 @@
 import torch
 import triton
 import triton.language as tl
-from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
@@ -102,6 +101,12 @@ def fused_sigmoid_mul(
         else:
             gate_stride_row = hidden_dim
         gate_stride_head = hidden_dim
+
+
+    try:
+        from torch.fx.experimental.symbolic_shapes import guard_or_true
+    except ImportError:
+        guard_or_true = bool
 
     out = attn_output if inplace else torch.empty_like(attn_output)
     block_h = 1024 if guard_or_true(num_tokens < 1024) else 2048
@@ -252,6 +257,11 @@ def _launch_fused_gate_sigmoid_mul(
             min(triton.next_power_of_2(triton.cdiv(hidden_dim, 256)), max_warps), 4
         ),
     }
+
+    try:
+        from torch.fx.experimental.symbolic_shapes import guard_or_false
+    except ImportError:
+        guard_or_false = bool
 
     if guard_or_false(num_tokens >= 1024) or is_batch_invariant_mode_enabled():
         config["num_warps"] = min(config["num_warps"], 8)

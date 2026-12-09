@@ -453,7 +453,7 @@ def fused_moe_kernel(
     if inactive_expert:
         # The down GEMM never reads inactive sorted or half-width intermediates.
         # Add/reduce outputs already hold their initial value and must stay intact.
-        if not (c_sorted or FUSE_SWIGLU or FUSE_ADD_TO_OUTPUT or FUSE_SUM_ALL_REDUCE):
+        if not ((c_sorted or FUSE_SWIGLU) or (FUSE_ADD_TO_OUTPUT or FUSE_SUM_ALL_REDUCE)):
             write_zeros_to_output(
                 c_ptr,
                 stride_cm,
@@ -479,7 +479,7 @@ def fused_moe_kernel(
         offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)) % N
     offs_k = tl.arange(0, BLOCK_SIZE_K)
     if a_desc is not None:
-        assert use_fp8_w8a8 and group_n > 0 and group_k > 0
+        assert (use_fp8_w8a8 and (group_n > 0)) and (group_k > 0)
         start_offs_m = pid_m * BLOCK_SIZE_M
     else:
         a_ptrs = a_ptr + (

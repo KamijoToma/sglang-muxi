@@ -31,9 +31,41 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 import torch
+
+from sglang.srt.utils.device import is_metax
 from torch.distributed import ReduceOp
 
 logger = logging.getLogger(__name__)
+
+
+_OFFICIAL_HPCC_HCCL_SO = "/opt/hpcc/lib/libhccl.so"
+_HCCL_CORE_SYMBOL_MAP = {
+    "ncclGetErrorString": "hcclGetErrorString",
+    "ncclGetVersion": "hcclGetVersion",
+    "ncclGetUniqueId": "hcclGetUniqueId",
+    "ncclCommInitRank": "hcclCommInitRank",
+    "ncclCommInitRankConfig": "hcclCommInitRankConfig",
+    "ncclAllReduce": "hcclAllReduce",
+    "ncclAllGather": "hcclAllGather",
+    "ncclReduce": "hcclReduce",
+    "ncclReduceScatter": "hcclReduceScatter",
+    "ncclSend": "hcclSend",
+    "ncclRecv": "hcclRecv",
+    "ncclBroadcast": "hcclBroadcast",
+    "ncclCommDestroy": "hcclCommDestroy",
+    "ncclGroupStart": "hcclGroupStart",
+    "ncclGroupEnd": "hcclGroupEnd",
+}
+
+
+def _is_mars_torch() -> bool:
+    return is_metax()
+
+
+def _is_official_mars_hccl(so_file: Optional[str]) -> bool:
+    if not _is_mars_torch() or not so_file:
+        return False
+    return os.path.realpath(so_file) == os.path.realpath(_OFFICIAL_HPCC_HCCL_SO) and os.path.isfile(_OFFICIAL_HPCC_HCCL_SO)
 
 
 def find_nccl_library() -> str:
@@ -53,7 +85,9 @@ def find_nccl_library() -> str:
             "Found nccl from environment variable SGLANG_NCCL_SO_PATH=%s", so_file
         )
     else:
-        if torch.version.cuda is not None:
+        if _is_mars_torch() and os.path.isfile(_OFFICIAL_HPCC_HCCL_SO):
+            so_file = _OFFICIAL_HPCC_HCCL_SO
+        elif torch.version.cuda is not None:
             so_file = "libnccl.so.2"
         elif torch.version.hip is not None:
             so_file = "librccl.so.1"
@@ -430,6 +464,7 @@ class NCCLLibrary:
     def __init__(self, so_file: Optional[str] = None):
 
         so_file = so_file or find_nccl_library()
+        self._is_mars_hccl = _is_official_mars_hccl(so_file)
 
         try:
             if so_file not in NCCLLibrary.path_to_dict_mapping:
@@ -455,10 +490,15 @@ class NCCLLibrary:
             # Copy: optional symbols of this library must not leak into the
             # class list that another library path binds from.
             exported_functions = list(NCCLLibrary.exported_functions)
-            if hasattr(self.lib, "ncclCommWindowRegister"):
+            if not self._is_mars_hccl and hasattr(self.lib, "ncclCommWindowRegister"):
                 exported_functions.extend(NCCLLibrary.exported_functions_symm_mem)
             for func in exported_functions:
-                f = getattr(self.lib, func.name)
+                symbol_name = (
+                    _HCCL_CORE_SYMBOL_MAP[func.name]
+                    if self._is_mars_hccl
+                    else func.name
+                )
+                f = getattr(self.lib, symbol_name)
                 f.restype = func.restype
                 f.argtypes = func.argtypes
                 _funcs[func.name] = f
@@ -499,6 +539,11 @@ class NCCLLibrary:
         rank: int,
         config: Optional[ncclConfig_t] = None,
     ) -> ncclComm_t:
+        if self._is_mars_hccl:
+            raise NotImplementedError(
+                "HCCL_CONFIG_T_UNSUPPORTED: ncclConfig_t (96B v23000) is incompatible "
+                "with hcclConfig_v21400 (24B); use ncclCommInitRank default path"
+            )
         comm = ncclComm_t()
         if config is None:
             # Equivalent to NCCL_CONFIG_INITIALIZER (header-layout version).
@@ -652,6 +697,8 @@ class NCCLLibrary:
     def ncclCommWindowRegister(
         self, comm: ncclComm_t, buff: buffer_type, size: int, win_flags: int
     ) -> ncclWindow_t:
+        if self._is_mars_hccl:
+            raise NotImplementedError("HCCL_SYMM_MEM_UNSUPPORTED_ON_MARS_HCCL")
         window = ncclWindow_t()
         self.NCCL_CHECK(
             self._funcs["ncclCommWindowRegister"](
@@ -661,14 +708,20 @@ class NCCLLibrary:
         return window
 
     def ncclCommWindowDeregister(self, comm: ncclComm_t, window: ncclWindow_t) -> None:
+        if self._is_mars_hccl:
+            raise NotImplementedError("HCCL_SYMM_MEM_UNSUPPORTED_ON_MARS_HCCL")
         self.NCCL_CHECK(self._funcs["ncclCommWindowDeregister"](comm, window))
 
     def ncclMemAlloc(self, size: int) -> int:
+        if self._is_mars_hccl:
+            raise NotImplementedError("HCCL_SYMM_MEM_UNSUPPORTED_ON_MARS_HCCL")
         ptr = buffer_type()
         self.NCCL_CHECK(self._funcs["ncclMemAlloc"](ctypes.byref(ptr), size))
         return ptr.value
 
     def ncclMemFree(self, ptr: int) -> None:
+        if self._is_mars_hccl:
+            raise NotImplementedError("HCCL_SYMM_MEM_UNSUPPORTED_ON_MARS_HCCL")
         self.NCCL_CHECK(self._funcs["ncclMemFree"](buffer_type(ptr)))
 
     def ncclGroupStart(self) -> None:

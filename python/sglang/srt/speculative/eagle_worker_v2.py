@@ -130,6 +130,7 @@ from sglang.srt.utils.async_probe import (
 )
 from sglang.srt.utils.common import fast_topk
 from sglang.srt.utils.device import (
+    is_metax,
     get_available_gpu_memory,
     is_cpu,
     is_cuda,
@@ -142,6 +143,7 @@ from sglang.srt.utils.log_utils import log_info_on_rank0
 
 _is_cpu = is_cpu()
 _is_npu = is_npu()
+_is_metax = is_metax()
 _is_cuda = is_cuda()
 _is_musa = is_musa()
 _is_hip = is_hip()
@@ -662,7 +664,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             )
 
             graph_supported_backend_types.append(DeepseekV4AttnBackend)
-        if _is_cuda:
+        if _is_cuda and not _is_metax:
             # FlashAttention is CUDA-only here; import lazily so MUSA and NPU
             # builds don't pull sgl_kernel in at import time.
             from sglang.srt.layers.attention.flashattention_backend import (

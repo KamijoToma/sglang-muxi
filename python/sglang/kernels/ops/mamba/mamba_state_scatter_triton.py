@@ -131,6 +131,70 @@ def track_mamba_state_if_needed_kernel(
                 )
 
 
+
+@triton.jit(do_not_specialize=["batch_size", "num_layers"])
+def track_mamba_state_if_needed_mars_kernel(
+    conv_states_ptr,
+    ssm_states_ptr,
+    cache_indices_ptr,
+    mamba_track_mask_ptr,
+    mamba_track_indices_ptr,
+    conv_layer_stride,
+    conv_row_stride,
+    ssm_layer_stride,
+    ssm_row_stride,
+    batch_size,
+    num_layers,
+    conv_state_numel_per_row: tl.constexpr,
+    ssm_state_numel_per_row: tl.constexpr,
+    CONV_CHUNK: tl.constexpr,
+    SSM_CHUNK: tl.constexpr,
+    NUM_CONV_CHUNKS: tl.constexpr,
+    NUM_SSM_CHUNKS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Mars-safe state tracker avoiding tl.cumsum miscompilation on small BS_POW2."""
+    pid = tl.program_id(0)
+    num_programs = tl.num_programs(0)
+    CHUNKS: tl.constexpr = NUM_CONV_CHUNKS + NUM_SSM_CHUNKS
+    items_per_row = CHUNKS * num_layers
+    c_l_stride = conv_layer_stride.to(tl.int64)
+    c_r_stride = conv_row_stride.to(tl.int64)
+    s_l_stride = ssm_layer_stride.to(tl.int64)
+    s_r_stride = ssm_row_stride.to(tl.int64)
+
+    for item in range(pid, batch_size * items_per_row, num_programs):
+        batch_idx = item // items_per_row
+        is_tracked = tl.load(mamba_track_mask_ptr + batch_idx).to(tl.int32)
+        if is_tracked != 0:
+            src_idx = tl.load(cache_indices_ptr + batch_idx).to(tl.int64)
+            dst_idx = tl.load(mamba_track_indices_ptr + batch_idx).to(tl.int64)
+            if (src_idx >= 0) & (dst_idx >= 0):
+                rem = item - batch_idx * items_per_row
+                layer_idx = (rem // CHUNKS).to(tl.int64)
+                chunk = rem % CHUNKS
+                if chunk < NUM_CONV_CHUNKS:
+                    _copy_track_chunk(
+                        conv_states_ptr + layer_idx * c_l_stride,
+                        src_idx * c_r_stride,
+                        dst_idx * c_r_stride,
+                        chunk * CONV_CHUNK,
+                        conv_state_numel_per_row,
+                        CONV_CHUNK,
+                        BLOCK_SIZE,
+                    )
+                else:
+                    _copy_track_chunk(
+                        ssm_states_ptr + layer_idx * s_l_stride,
+                        src_idx * s_r_stride,
+                        dst_idx * s_r_stride,
+                        (chunk - NUM_CONV_CHUNKS) * SSM_CHUNK,
+                        ssm_state_numel_per_row,
+                        SSM_CHUNK,
+                        BLOCK_SIZE,
+                    )
+
+
 _TRACK_BLOCK_SIZE = 8192
 _TRACK_CHUNK_BYTES = 32768
 _TRACK_PROGRAMS_PER_SM = 4
@@ -166,27 +230,55 @@ def _launch_track_mamba_states(
     max_items = batch_size * num_layers * (num_conv_chunks + num_ssm_chunks)
     device_index = conv_states.device.index or 0
     grid = (min(max_items, _TRACK_PROGRAMS_PER_SM * _num_sms(device_index)),)
-    track_mamba_state_if_needed_kernel[grid](
-        conv_states,
-        ssm_states,
-        cache_indices,
-        mamba_track_mask,
-        mamba_track_indices,
-        *conv_strides,
-        *ssm_strides,
-        batch_size,
-        num_layers,
-        conv_state_numel_per_row,
-        ssm_state_numel_per_row,
-        conv_chunk,
-        ssm_chunk,
-        num_conv_chunks,
-        num_ssm_chunks,
-        max(16, triton.next_power_of_2(batch_size)),
-        _TRACK_BLOCK_SIZE,
-        check_freed_slots,
-        num_warps=8,
-    )
+    if "+mars" in torch.__version__:
+        mars_block = 4096
+        mars_conv_chunk = max(mars_block, _TRACK_CHUNK_BYTES // conv_states.element_size())
+        mars_ssm_chunk = max(mars_block, _TRACK_CHUNK_BYTES // ssm_states.element_size())
+        mars_n_conv = triton.cdiv(conv_state_numel_per_row, mars_conv_chunk)
+        mars_n_ssm = triton.cdiv(ssm_state_numel_per_row, mars_ssm_chunk)
+        mars_max_items = batch_size * num_layers * (mars_n_conv + mars_n_ssm)
+        mars_grid = (min(mars_max_items, _TRACK_PROGRAMS_PER_SM * _num_sms(device_index)),)
+        track_mamba_state_if_needed_mars_kernel[mars_grid](
+            conv_states,
+            ssm_states,
+            cache_indices,
+            mamba_track_mask,
+            mamba_track_indices,
+            *conv_strides,
+            *ssm_strides,
+            batch_size,
+            num_layers,
+            conv_state_numel_per_row,
+            ssm_state_numel_per_row,
+            mars_conv_chunk,
+            mars_ssm_chunk,
+            mars_n_conv,
+            mars_n_ssm,
+            mars_block,
+            num_warps=4,
+        )
+    else:
+        track_mamba_state_if_needed_kernel[grid](
+            conv_states,
+            ssm_states,
+            cache_indices,
+            mamba_track_mask,
+            mamba_track_indices,
+            *conv_strides,
+            *ssm_strides,
+            batch_size,
+            num_layers,
+            conv_state_numel_per_row,
+            ssm_state_numel_per_row,
+            conv_chunk,
+            ssm_chunk,
+            num_conv_chunks,
+            num_ssm_chunks,
+            max(16, triton.next_power_of_2(batch_size)),
+            _TRACK_BLOCK_SIZE,
+            check_freed_slots,
+            num_warps=8,
+        )
 
 
 def track_mamba_states_if_needed(

@@ -12,7 +12,7 @@ from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_weights_supported,
     weight_cache_key,
 )
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_metax, is_npu
 
 _is_npu = is_npu()
 
@@ -49,7 +49,9 @@ class GroupedGemmaRMSNorm(nn.Module):
         # init-static, so resolve it once here (device/dtype stay per-call).
         effective_group_size = group_size if group_size is not None else hidden_size
         self._jit_group_size = (
-            effective_group_size if effective_group_size % 512 == 0 else None
+            effective_group_size
+            if effective_group_size % 512 == 0 and not is_metax()
+            else None
         )
 
     def _weight_loader(self, param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
@@ -194,7 +196,8 @@ class GatedResidual(HyperConnectionBase):
             )
             # hc_combine rejects other shapes; device and dtype are checked per call.
             self._jit_combine_ok = (
-                self.hidden_size % 8 == 0
+                not is_metax()
+                and self.hidden_size % 8 == 0
                 and (self.hc_count * self.hidden_size) % 2048 == 0
             )
             vecs = self.hc_count * self.hidden_size // 8

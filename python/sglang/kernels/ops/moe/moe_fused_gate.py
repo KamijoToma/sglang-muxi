@@ -363,13 +363,14 @@ def moe_fused_gate(
             routed_scaling_factor,
             apply_routed_scaling_factor_on_output,
         )
-        if moe_route_radix.covered(scores, bias, topk):
+        if "+mars" not in torch.__version__ and moe_route_radix.covered(scores, bias, topk):
             return moe_route_radix.route_radix(*radix_args, sorted=False)
 
     # One-warp-per-token CUDA router: same selection, order and padding contract
     # as the Triton kernel below.
     if (
-        moe_softcapping == 0.0
+        "+mars" not in torch.__version__
+        and moe_softcapping == 0.0
         and moe_route_warp.covered(
             scores.dtype,
             scores.shape[1],

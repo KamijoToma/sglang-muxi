@@ -37,6 +37,7 @@ from sglang.srt.layers.moe.utils import (
 )
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import (
+    is_metax,
     cpu_has_amx_support,
     get_bool_env_var,
     is_cpu,
@@ -55,6 +56,7 @@ if TYPE_CHECKING:
 
 _is_hip = is_hip()
 _is_cuda = is_cuda()
+_is_metax = is_metax()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
@@ -63,7 +65,11 @@ _is_musa = is_musa()
 
 
 if _is_cuda:
-    from sgl_kernel import moe_sum_reduce
+    if _is_metax:
+        from sglang._lazy_import import LazyImport
+        moe_sum_reduce = LazyImport("sgl_kernel", "moe_sum_reduce")
+    else:
+        from sgl_kernel import moe_sum_reduce
 
     from sglang.kernels.ops.activation.activation import (
         gelu_and_mul,
@@ -856,6 +862,10 @@ def _fused_moe_kernel_sequence(
                         intermediate_cache2,
                         swiglu_limit_for_silu_and_mul_clamp,
                     )
+                elif _is_metax:
+                    x = intermediate_cache1.view(-1, N)
+                    d = x.shape[-1] // 2
+                    intermediate_cache2.copy_(F.silu(x[..., :d]) * x[..., d:])
                 else:
                     silu_and_mul(intermediate_cache1.view(-1, N), intermediate_cache2)
             else:
@@ -869,6 +879,10 @@ def _fused_moe_kernel_sequence(
                     activation,
                     swiglu_limit=swiglu_limit_for_triton,
                 )
+        elif _is_cuda and _is_metax:
+            x = intermediate_cache1.view(-1, N)
+            d = x.shape[-1] // 2
+            intermediate_cache2.copy_(F.silu(x[..., :d]) * x[..., d:])
         elif _is_cuda or _is_hip or _is_xpu:
             silu_and_mul(
                 intermediate_cache1.view(-1, N), intermediate_cache2, **row_filter
@@ -1066,8 +1080,14 @@ def moe_combine_topk(
                 out=out_hidden_states,
             ).squeeze(dim=1)
         else:
+            if _is_metax:
+                moe_sum_reduce_triton(
+                    intermediate_cache3.view(*intermediate_cache3.shape),
+                    out_hidden_states,
+                    routed_scaling_factor,
+                )
             # According to micro benchmark results, torch.compile can get better performance for small token.
-            if _use_moe_sum_reduce_torch_compile(num_tokens):
+            elif _use_moe_sum_reduce_torch_compile(num_tokens):
                 if is_arch_support_pdl():
                     moe_sum_reduce_triton(
                         intermediate_cache3.view(*intermediate_cache3.shape),

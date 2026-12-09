@@ -395,7 +395,7 @@ def build_tree_kernel_efficient_func(
             num_verify_tokens,
             tree_mask_mode,
         )
-    elif _is_xpu:
+    elif _is_xpu or "+mars" in torch.__version__:
         sgl_build_tree_kernel_triton(
             parent_list,
             top_scores_index,
@@ -489,7 +489,18 @@ def verify_tree_greedy_func(
     retrieve_next_sibling: torch.Tensor,
     target_predict: torch.Tensor,
 ):
-    if _is_cuda or _is_hip or _is_musa:
+    if "+mars" in torch.__version__:
+        verify_tree_greedy_triton(
+            predicts=predicts,
+            accept_index=accept_index,
+            accept_token_num=accept_token_num,
+            candidates=candidates,
+            retrieve_index=retrieve_index,
+            retrieve_next_token=retrieve_next_token,
+            retrieve_next_sibling=retrieve_next_sibling,
+            target_predict=target_predict,
+        )
+    elif _is_cuda or _is_hip or _is_musa:
         if _is_cuda or _is_hip:
             from sglang.kernels.ops.speculative.tree import verify_tree_greedy
         else:

@@ -53,6 +53,7 @@ __all__ = [
     "is_musa",
     "is_mps",
     "is_sail",
+    "is_metax",
     "is_float4_e2m1fn_x2",
     "get_cuda_version",
     "device_context",
@@ -240,6 +241,19 @@ def is_mps() -> bool:
 @lru_cache(maxsize=1)
 def is_sail() -> bool:
     return torch.cuda.is_available() and "ZW" in torch.cuda.get_device_name()
+
+
+@lru_cache(maxsize=1)
+def is_metax() -> bool:
+    if "+mars" in getattr(torch, "__version__", ""):
+        return True
+    try:
+        return (
+            torch.cuda.is_available()
+            and "mars" in torch.cuda.get_device_name(0).lower()
+        )
+    except Exception:
+        return False
 
 
 def is_float4_e2m1fn_x2(dtype) -> bool:
