@@ -222,8 +222,18 @@ def launch_graph_metadata(
 
 
 @triton.jit
+def _load_i32_ptr(ptr_table, idx):
+    return tl.load(ptr_table + idx).to(tl.pointer_type(tl.int32))
+
+
+@triton.jit
+def _load_i64_ptr(ptr_table, idx):
+    return tl.load(ptr_table + idx).to(tl.pointer_type(tl.int64))
+
+
+@triton.jit
 def _qsa_draft_graph_metadata_kernel(
-    buffers,
+    ptr_table,
     seq_lens,
     req_pool,
     req_to_token,
@@ -233,34 +243,71 @@ def _qsa_draft_graph_metadata_kernel(
     MAX_PAGES: tl.constexpr,
     RATIO: tl.constexpr,
     FULL_PAGE: tl.constexpr,
+    STATE_IS_I64: tl.constexpr,
 ):
-    for step in tl.static_range(len(buffers)):
-        if tl.program_id(2) == step:
-            buf = buffers[step]
-            _qsa_graph_row_metadata_kernel(
-                buf[0],
-                buf[1],
-                buf[2],
-                buf[3],
-                buf[4],
-                buf[5],
-                buf[6],
-                buf[7],
-                req_to_token,
-                row_stride,
-                MAX_PAGES,
-                RATIO,
-                FULL_PAGE,
-                128,
-                seq_lens,
-                req_pool,
-                buf[8],
-                bs,
-                num_padding,
-                extend_len=0,
-                seq_offset=step + 1,
-                MODE=0,
-            )
+    # Index a device pointer table rather than passing nested tensor tuples:
+    # Triton 3.0's JIT binder mangles every kernel parameter via arg.dtype, so
+    # tuple args raise AttributeError before the kernel compiles.
+    step = tl.program_id(2)
+    base = ptr_table + step.to(tl.int64) * 9
+    b0 = _load_i32_ptr(base, 0)
+    b1 = _load_i32_ptr(base, 1)
+    b2 = _load_i32_ptr(base, 2)
+    b3 = _load_i32_ptr(base, 3)
+    b4 = _load_i32_ptr(base, 4)
+    b5 = _load_i32_ptr(base, 5)
+    b7 = _load_i32_ptr(base, 7)
+    b8 = _load_i32_ptr(base, 8)
+    if STATE_IS_I64:
+        _qsa_graph_row_metadata_kernel(
+            b0,
+            b1,
+            b2,
+            b3,
+            b4,
+            b5,
+            _load_i64_ptr(base, 6),
+            b7,
+            req_to_token,
+            row_stride,
+            MAX_PAGES,
+            RATIO,
+            FULL_PAGE,
+            128,
+            seq_lens,
+            req_pool,
+            b8,
+            bs,
+            num_padding,
+            extend_len=0,
+            seq_offset=step + 1,
+            MODE=0,
+        )
+    else:
+        _qsa_graph_row_metadata_kernel(
+            b0,
+            b1,
+            b2,
+            b3,
+            b4,
+            b5,
+            _load_i32_ptr(base, 6),
+            b7,
+            req_to_token,
+            row_stride,
+            MAX_PAGES,
+            RATIO,
+            FULL_PAGE,
+            128,
+            seq_lens,
+            req_pool,
+            b8,
+            bs,
+            num_padding,
+            extend_len=0,
+            seq_offset=step + 1,
+            MODE=0,
+        )
 
 
 def prepare_draft_graph_metadata(metadata, req_to_token, pool):
@@ -278,30 +325,99 @@ def prepare_draft_graph_metadata(metadata, req_to_token, pool):
         )
         for m in metadata
     )
+    can_use_ptr_table = len(buffers) > 0 and all(
+        t.device == req_to_token.device
+        and t.is_contiguous()
+        and (
+            (t.dtype in (torch.int32, torch.int64) and t.dtype == buffers[0][6].dtype)
+            if j == 6
+            else t.dtype == torch.int32
+        )
+        for step_bufs in buffers
+        for j, t in enumerate(step_bufs)
+    )
+    if can_use_ptr_table:
+        ptr_table = torch.tensor(
+            [[t.data_ptr() for t in step_bufs] for step_bufs in buffers],
+            dtype=torch.int64,
+            device=req_to_token.device,
+        )
+        state_is_i64 = buffers[0][6].dtype == torch.int64
+    else:
+        ptr_table = None
+        state_is_i64 = False
+    max_pages = (
+        metadata[0].indexer_metadata.graph_compressed_page_table.shape[1]
+        if metadata
+        else 0
+    )
     return (
         buffers,
+        ptr_table,
+        state_is_i64,
         req_to_token,
         req_to_token.stride(0),
-        metadata[0].indexer_metadata.graph_compressed_page_table.shape[1],
+        max_pages,
         pool.qsa_compress_ratio,
         pool.qsa_compressed_page_size * pool.qsa_compress_ratio,
     )
 
 
 def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_padding):
-    buffers, req_to_token, row_stride, max_pages, ratio, full_page = args
-    if bs == 0:
-        return
-    _qsa_draft_graph_metadata_kernel[(bs, triton.cdiv(max_pages, 128), len(buffers))](
+    (
         buffers,
-        seq_lens,
-        req_pool_indices,
+        ptr_table,
+        state_is_i64,
         req_to_token,
         row_stride,
-        bs,
-        max(0, min(int(num_padding or 0), bs)),
         max_pages,
         ratio,
         full_page,
-        num_warps=1,
-    )
+    ) = args
+    if bs == 0 or not buffers:
+        return
+    clamped_padding = max(0, min(int(num_padding or 0), bs))
+    if ptr_table is not None:
+        _qsa_draft_graph_metadata_kernel[
+            (bs, triton.cdiv(max_pages, 128), len(buffers))
+        ](
+            ptr_table,
+            seq_lens,
+            req_pool_indices,
+            req_to_token,
+            row_stride,
+            bs,
+            clamped_padding,
+            max_pages,
+            ratio,
+            full_page,
+            state_is_i64,
+            num_warps=1,
+        )
+        return
+    for step, buf in enumerate(buffers):
+        _qsa_graph_row_metadata_kernel[(bs, triton.cdiv(max_pages, 128))](
+            buf[0],
+            buf[1],
+            buf[2],
+            buf[3],
+            buf[4],
+            buf[5],
+            buf[6],
+            buf[7],
+            req_to_token,
+            row_stride,
+            max_pages,
+            ratio,
+            full_page,
+            128,
+            seq_lens,
+            req_pool_indices,
+            buf[8],
+            bs,
+            clamped_padding,
+            extend_len=0,
+            seq_offset=step + 1,
+            MODE=0,
+            num_warps=1,
+        )
