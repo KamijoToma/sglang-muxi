@@ -77,11 +77,13 @@ from sglang.srt.utils import (
     is_flashinfer_available,
     is_gfx95_supported,
     is_hip,
+    is_metax,
     is_npu,
 )
 from sglang.srt.utils.device import get_compiler_backend
 
 _is_cuda = is_cuda()
+_is_metax = is_metax()
 _is_npu = is_npu()
 if _is_npu:
     from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
@@ -102,21 +104,23 @@ def _gfx1250_try_gfx95():
 
 
 _muse_gfx95_like = _is_gfx95 or (is_hip() and _gfx1250_try_gfx95())
+_use_dflash_candidates = _muse_gfx95_like or _is_metax
 if _muse_gfx95_like:
     from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
         rowmajor_gemm,
         rowmajor_gemm_applies,
         rowmajor_gemm_partials,
     )
-    from sglang.kernels.ops.speculative.dflash_candidates import (
-        MAX_PACKED_ID,
-        merge_candidates,
-        topk_packed,
-    )
     from sglang.kernels.ops.speculative.dflash_grouped_conv import (
         conv_applies,
         conv_finish_add_rmsnorm,
         conv_prepare,
+    )
+if _use_dflash_candidates:
+    from sglang.kernels.ops.speculative.dflash_candidates import (
+        MAX_PACKED_ID,
+        merge_candidates,
+        topk_packed,
     )
 
 # MI355X, TP4 Muse Spark draft (SGLANG_ROCM_MUSE_DFLASH_DENSE): the QKV [2560, 8192], MLP down [8192, 7168] and
@@ -1776,7 +1780,7 @@ class CandidateSelector(nn.Module):
         top_k: int,
     ) -> None:
         super().__init__()
-        if not is_flashinfer_available():
+        if not is_flashinfer_available() and not _use_dflash_candidates:
             logger.warning(
                 "flashinfer is unavailable; the DFlash2 selector falls back to "
                 "torch.topk, which roughly halves end-to-end throughput on a large "
@@ -1912,7 +1916,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         # travel in one all-gather and one kernel merges them and applies the transform.
         # The head's shard count is checked per call: the head is attached later.
         self.merge_candidates_fused = (
-            _muse_gfx95_like
+            _use_dflash_candidates
             and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES.get()
             and int(config.vocab_size) < MAX_PACKED_ID
         )

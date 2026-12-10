@@ -23,6 +23,7 @@ _PTX_NARROW_KDA_ADD = tl.constexpr(is_cuda() and not _is_hip)
 _is_sm90 = is_sm90_supported()
 _is_sm103 = is_cuda() and get_device_sm() == 103
 _is_sm107 = is_cuda() and get_device_sm() == 107
+_is_metax = "+mars" in getattr(torch, "__version__", "")
 
 
 def _select_recurrent_launch_config(
@@ -37,6 +38,19 @@ def _select_recurrent_launch_config(
     cache_steps: int = 0,
 ) -> tuple[int, int]:
     """Select the value tile and warp count for recurrent GDN/KDA."""
+    if (
+        _is_metax
+        and target_verify
+        and not is_kda
+        and k == 128
+        and v == 128
+        and 0 < n <= 32
+    ):
+        # Tuned on MetaX X203 (Mars_03) for Qwen4 GDN speculative verify (bit-exact vs BV=32):
+        # BV=4/8 spreads the V-tile update across 8x/4x CTAs (2.1x-3.05x faster at N=1..32).
+        if n == 1 or (n <= 8 and (cache_steps or 0) <= 4):
+            return 4, 1
+        return 8, 1
     if (
         _is_hip
         and _is_gfx95
