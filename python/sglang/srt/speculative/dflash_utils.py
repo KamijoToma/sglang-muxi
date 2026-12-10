@@ -27,7 +27,7 @@ from sglang.srt.model_executor.runner_utils.pool import borrow_graph_pool
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.sampling.penalties import uses_penalty
 from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
-from sglang.srt.utils import is_cuda, is_npu
+from sglang.srt.utils import is_cuda, is_metax, is_npu
 
 _is_cuda = is_cuda()
 if _is_cuda:
@@ -56,7 +56,9 @@ _DFLASH_VERIFY_SKIP_CUSTOM_MASK_BACKENDS = frozenset(
 
 # DFlash does not run sampling verify on NPU, even where the op exists.
 _DFLASH_SAMPLING_VERIFY_AVAILABLE = (
-    tree_speculative_sampling_target_only is not None and not is_npu()
+    tree_speculative_sampling_target_only is not None
+    and not is_npu()
+    and not is_metax()
 )
 
 

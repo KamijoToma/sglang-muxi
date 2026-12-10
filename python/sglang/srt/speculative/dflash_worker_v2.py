@@ -156,11 +156,13 @@ from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
     is_hip,
+    is_metax,
     is_npu,
     is_xpu,
 )
 
 _is_npu = is_npu()
+_is_metax = is_metax()
 
 
 if TYPE_CHECKING:
@@ -595,7 +597,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.draft_model = bundle.draft_model
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
-        self._selector_sampling_enabled = not _is_npu
+        self._selector_sampling_enabled = not (_is_npu or _is_metax)
         self.lilicorr = self.draft_model.lilicorr
         # The sampled commit rides the selector's accept path.
         self._lilicorr_sampling_enabled = self.lilicorr is not None and (
@@ -776,8 +778,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._use_commit_metadata = (
             is_cuda() and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
         )
+        # MetaX HPCC hits hcblas ATU faults when mid-serving aux graphs lazily capture on temporary streams.
         self._use_aux_graph = (
             is_cuda()
+            and not _is_metax
             and get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
             and self.lilicorr is None
             and envs.SGLANG_OPT_DFLASH_AUX_GRAPH.get()
