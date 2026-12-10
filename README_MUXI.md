@@ -17,10 +17,12 @@
    - Built-in `qwen4` XML parallel tool-call detector (`qwen4_detector.py`) and thinking parser (`reasoning_parser.py`), with `serving_chat.py` preserving special-token delimiters (`</think>`) for `qwen4` so OpenAI `/v1/chat/completions` cleanly separates `reasoning_content` and `content` across both streaming and non-streaming clients.
 
 3. **MetaX X203 Triton Kernels & Tuned Configs**:
-   - **QSA Coalesced Sparse Decode (`sparse_attn.py`)**: Symmetric `[BLOCK_N, BLOCK_D]` contiguous K/V loads + `tl.trans(keys)`, `tl.constexpr` strides, Mars `num_splits` schedule, and `SINGLE_STAGE` bypass (`0.587 ms` / `10` layers at `B=1, L=1907`).
-   - **QSA MQA (`mqa.py`) & GPU-Vectorized TopK (`fast_topk.py`)**: CUDA-Graph-safe `fast_topk` without host `.tolist()` synchronization + Triton MQA decode.
-   - **Pure-Triton `moe_align_block_size` (`moe_align_block_size.py`), `Mars_03` MoE Configs, and Sparse CUDA Graph Schedule (`cuda_graph_hook.py`)**: Eliminates PyTorch alignment fallbacks, bundles tuned BF16 & W8A16 configs under `python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_0_0/`, and defaults MetaX decode CUDA graph capture to sparse powers of two (`1, 2, 4, ..., max_bs`), cutting resident HPCC threads per rank by **64%** (`1,727 -> 622`) and eliminating 64-vCPU container CFS throttling (`71% -> 0%`).
-   - **GDN Decode Schedule (`fused_recurrent.py`)**: Batch-adaptive `(BV, num_warps, num_stages)` schedule (`1.08–1.26×` in BF16 and `1.47–1.99×` in FP32 across 30 GDN layers).
+   - **QSA Coalesced Sparse Attention & Triton MQA (`sparse_attn.py`, `mqa.py`, `fast_topk.py`)**:
+     - Decode: symmetric `[BLOCK_N, BLOCK_D]` contiguous K/V loads + `tl.trans(keys)`, Mars `num_splits` schedule (`0.587 ms` / `10` layers at `B=1, L=1907`), and **Split-N parallel 4-pass radix `fast_topk`** (`>4096` columns), cutting 200K 10-layer `fast_topk` latency **`4.95–6.55×`** (`7.75–7.92 ms -> 1.21–1.60 ms`).
+     - Prefill: coalesced `[BLOCK_N, HEAD_DIM]` K loads + `(16, 2, 1)` MetaX config in `_sparse_gqa_prefill` / `_sparse_gqa_chunk_prefill` (**`7.54×`**, `149.0 -> 19.8 ms/layer` at `M=4096, L=37.6K`), plus pure-Triton BF16 `triton_qsa_mqa_prefill` replacing the PyTorch FP32 `einsum` fallback (**`9.6–11.0×`** at `37.6K–100K`).
+   - **Pure-Triton `moe_align_block_size` (`moe_align_block_size.py`), `Mars_03` MoE Configs, and Sparse CUDA Graph Schedule (`cuda_graph_hook.py`)**: Eliminates PyTorch alignment fallbacks, bundles tuned BF16 & W8A16 configs under `python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_0_0/` (including `M=8` DFlash2 block-verify tuning), and defaults MetaX decode CUDA graph capture to sparse powers of two (`1, 2, 4, ..., max_bs`), cutting resident HPCC threads per rank by **64%** (`1,727 -> 622`) and eliminating 64-vCPU container CFS throttling (`71% -> 0%`).
+   - **GDN Decode & Verify Schedule (`fused_recurrent.py`, `fused_sigmoid_gating_recurrent.py`)**: Batch-adaptive `(BV, num_warps, num_stages)` decode schedule (`1.08–1.26×` in BF16 and `1.47–1.99×` in FP32 across 30 GDN layers), plus MetaX `target_verify` tuning (`BV=4/8, num_warps=1`: **`2.70×` at `T=4`**, **`3.33×` at `T=8`** across 30 GDN layers).
+   - **DFlash2 on MetaX (`dflash.py`, `dflash_utils.py`, `dflash_worker_v2.py`, QSA pending ring)**: Sizes QSA pending ring via `qsa_pending_ring_size`, routes `candidate_topk` under TP through pure-Triton `topk_packed` + `merge_candidates` (`merge_candidates_fused`), and guards unsupported FlashInfer sampling/mid-serving aux graph paths (`_use_aux_graph` disabled on MetaX to avoid `hcblas` ATU faults on `bs>=2`).
 
 4. **Opt-In Online W8A16 MoE Quantization (`SGLANG_MARS_ONLINE_MOE_QUANT=w8a16`)**:
    - Compresses routed MoE expert weights to per-channel INT8 at load time inside [`unquant.py`](python/sglang/srt/layers/quantization/unquant.py), cutting per-GPU weight memory by **41.7%** (`34.05 GB -> 19.83 GB` at `TP=2`), expanding BF16 KV capacity by **+88.9%** (`~927K–999K -> 1.75M` tokens), and preserving cosine similarity `0.99989`. Off by default (preserves standard BF16 path when unset).
@@ -112,12 +114,42 @@ CUDA_VISIBLE_DEVICES=0,1 HIP_VISIBLE_DEVICES=0,1 python3 -m sglang.launch_server
   --cuda-graph-bs-decode 1 2 4 8 16 32 64 128 204 \
   --max-mamba-cache-size 1024 --max-running-requests 256 \
   --enforce-disable-flashinfer-allreduce-fusion \
+  --enable-cache-report \
   --ple-offload-embedding \
   --reasoning-parser qwen4 --tool-call-parser qwen4 \
   --host 0.0.0.0 --port 30000
 ```
 
-### 4. Production Tips
+### 4. Long-Context Speculative Coding-Agent (`TP=2` W8A16 + DFlash2 `block=8`)
+
+```bash
+SGLANG_MARS_ONLINE_MOE_QUANT=w8a16 \
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+SGLANG_OPT_DFLASH_AUX_GRAPH=0 \
+CUDA_VISIBLE_DEVICES=0,1 python3 -m sglang.launch_server \
+  --model-path /path/to/Qwen4-35B-A3B \
+  --chat-template /path/to/Qwen4-35B-A3B/tokenizer-compat/chat_template.jinja \
+  --trust-remote-code --language-model-only \
+  --dtype bfloat16 --kv-cache-dtype bfloat16 --mamba-ssm-dtype bfloat16 \
+  --tp-size 2 --mem-fraction-static 0.80 \
+  --chunked-prefill-size 4096 --max-prefill-tokens 8192 \
+  --cuda-graph-backend-decode full --cuda-graph-backend-prefill disabled \
+  --cuda-graph-bs-decode 1 2 4 8 16 32 \
+  --max-running-requests 64 --max-mamba-cache-size 1024 \
+  --enforce-disable-flashinfer-allreduce-fusion \
+  --enable-cache-report \
+  --ple-offload-embedding \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-model-path /path/to/Qwen4-35B-A3B-Dflash2 \
+  --speculative-draft-attention-backend triton \
+  --speculative-dflash-block-size 8 --speculative-num-draft-tokens 8 \
+  --reasoning-parser qwen4 --tool-call-parser qwen4 \
+  --host 0.0.0.0 --port 30000
+```
+
+### 5. Production Tips
+- **Enable `--enable-cache-report` for agent harnesses**: Without `--enable-cache-report`, RadixCache hits still accelerate prefill server-side (`88–99%`), but OpenAI `usage.prompt_tokens_details.cached_tokens` reports `0` to coding-agent clients.
+- **Avoid mid-serving DFlash aux CUDA graphs on MetaX**: Keep `SGLANG_OPT_DFLASH_AUX_GRAPH=0` (`_use_aux_graph` is also guarded by `not _is_metax`), because lazy aux-graph capture on temporary streams at `bs >= 2` can trigger `hcblas` ATU faults (`xnack(0x8)`).
 - **Avoid HPCC thread-explosion CFS throttling**: MetaX HPCC spawns ~51 persistent threads per captured CUDA graph; capturing 30 dense graphs hits container 64-vCPU CFS limits (`71%` throttled idle time). `sglang-muxi` now defaults MetaX decode graphs to sparse powers of two (`~6–9` graphs), cutting capture time **3.94×** (`187.3s -> 47.5s`) and restoring single-stream 10K decode from `20.2` to **`61.4 tok/s`** while keeping `bs=204` headroom.
 - **Long-prompt activation headroom**: `--mem-fraction-static 0.78` + `--chunked-prefill-size 4096 --max-prefill-tokens 8192` + `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` leaves **`~10.8 GB`** free GPU memory after CUDA graph capture (vs `1.85 GB` at `0.88`) while still allocating **`1,151,680` KV tokens** under W8A16 (`200K` context uses only `17%` of the pool).
 - **Mixed prefill/decode latency isolation**: add `--enable-mixed-chunk` to keep worst-case inter-token latency under `1 s` (`968.8 ms` at `C=32` vs `17.2–18.6 s` without mixed chunking).
@@ -153,6 +185,15 @@ Multi-turn tool-calling agent session (`chunked_prefill_size=4096`, `1,151,680` 
 | **100K** | `followup` | `100,177` | **`100,096` (`99.9%`)** | `81` | `0.58 s` | — | **`50.82 tok/s`** | `19.40 ms` | `9%` / `55,246` |
 | **200K** | `append` | `199,466` | `100,160` (`50.2%`) | `99,306` | `58.25 s` | **`1,704.9 tok/s`** | **`42.32 tok/s`** | `23.51 ms` | `17%` / `55,266` |
 | **200K** | `followup` | `199,758` | **`199,680` (`99.96%`)** | `78` | **`0.61 s`** | — | **`42.72 tok/s`** | `23.64 ms` | **`17%`** / `55,266` |
+
+### Speculative Decoding & Prefill Scaling (`10K -> 200K`, `TP=2` W8A16 + Stacked MetaX Opts)
+
+1. **Decode `10K -> 200K` (`Split-N fast_topk` + `GDN verify` + `MoE M=8` + `DFlash2 fused candidates`)**:
+   - **DFlash2 (`block=8`)**: step latency `ITL P50` dropped at `200K` from `41.33 / 41.46 ms` to **`31.53 / 32.03 ms`** (`-9.43 to -9.80 ms`, nearly flat from `29.76 ms` at `10K`); `200K` client decode reached **`140.72` (append, `acc=3.52`) / `173.79 tok/s` (followup, `acc=4.82`)**, **`4.07×`** the non-speculative `42.72 tok/s` baseline.
+   - **MTP (`steps=3, draft=4`)**: step latency `ITL P50` at `200K` dropped from `36.38 / 36.04 ms` to **`27.35 / 26.56 ms`** (`10K -> 200K` zero degradation vs `26.85 ms` at `10K`); `200K` decode reached **`130.17 / 145.70 tok/s`**.
+2. **QSA Prefill (`coalesced sparse GQA` + `triton_qsa_mqa_prefill`) on Real Coding-Agent Session (`28.7K -> 53.0K`)**:
+   - `4K`-chunk pure prefill throughput rose from **`1,897–1,981 tok/s`** to **`5,223–5,556 tok/s`** (`~2.75×`).
+   - File-read `~19K` incremental prompt TTFT dropped from **`10.19 s`** (`18,441` new tokens) to **`5.40 s`** (`19,238` new tokens).
 
 ---
 
