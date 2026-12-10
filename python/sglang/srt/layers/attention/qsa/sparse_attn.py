@@ -29,8 +29,8 @@ _L20_CONFIGS = [
 
 def _get_best_config(total_q: int):
     if _is_metax:
-        # HPCC arch80 has 64 KiB shared memory per block.
-        return (32, 4, 1)
+        # MetaX X203 (Mars_03, 64 KiB LDS): BLOCK_N=16, num_warps=2 avoids spill/occupancy cliff (7.5x faster).
+        return (16, 2, 1)
     if is_batch_invariant_mode_enabled():
         return (32, 4, 2)
     table = _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
@@ -104,16 +104,16 @@ def _sparse_gqa_prefill(
         token = tl.load(idx_row + current * si_n, mask=current < topk, other=-1)
         valid = token >= 0
         keys = tl.load(
-            k_base + token[None, :] * sk_n + offs_d[:, None] * sk_d,
-            mask=valid[None, :],
+            k_base + token[:, None] * sk_n + offs_d[None, :] * sk_d,
+            mask=valid[:, None],
             other=0.0,
-        )
+        ).to(q_values.dtype)
         values = tl.load(
             v_base + token[:, None] * sv_n + offs_d[None, :] * sv_d,
             mask=valid[:, None],
             other=0.0,
         )
-        scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
+        scores = tl.where(valid[None, :], tl.dot(q_values, tl.trans(keys)), -float("inf"))
         next_max = tl.maximum(max_value, tl.max(scores, 1))
         alpha = tl.math.exp2(max_value - next_max)
         probabilities = tl.math.exp2(scores - next_max[:, None])
@@ -257,8 +257,8 @@ def _sparse_gqa_chunk_prefill(
             # 64-bit: slot * sk_n overflows int32 on a pool of a few M tokens.
             token = token.to(tl.int64)
         keys = tl.load(
-            k_base + token[None, :] * sk_n + offs_d[:, None] * sk_d,
-            mask=valid[None, :],
+            k_base + token[:, None] * sk_n + offs_d[None, :] * sk_d,
+            mask=valid[:, None],
             other=0.0,
         )
         values = tl.load(
@@ -270,7 +270,7 @@ def _sparse_gqa_chunk_prefill(
         # QSA stores unscaled K/V, so a plain cast supports both callers.
         keys = keys.to(q_values.dtype)
         values = values.to(q_values.dtype)
-        scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
+        scores = tl.where(valid[None, :], tl.dot(q_values, tl.trans(keys)), -float("inf"))
         next_max = tl.maximum(max_value, tl.max(scores, 1))
         alpha = tl.math.exp2(max_value - next_max)
         probabilities = tl.math.exp2(scores - next_max[:, None])

@@ -724,6 +724,8 @@ def qsa_mqa_prefill(
         return qsa_mqa_packed(q, k, row_starts, row_ends)
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
+    if q.is_cuda and _is_metax and triton is not None:
+        return triton_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
     return torch_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
 
 
@@ -759,6 +761,87 @@ def _triton_decode_ctas_per_row(rows: int, device: torch.device) -> int:
 
 
 if triton is not None:
+
+    @triton.jit
+    def _triton_qsa_mqa_prefill_kernel(
+        q_ptr,
+        k_ptr,
+        rs_ptr,
+        re_ptr,
+        out_ptr,
+        inv_scale,
+        M,
+        N,
+        sq0,
+        sq1,
+        sq2,
+        sk0,
+        sk2,
+        so0,
+        so1,
+        HEADS: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        m_mask = offs_m < M
+        n_mask = offs_n < N
+
+        row_starts = tl.load(rs_ptr + offs_m, mask=m_mask, other=0)
+        row_ends = tl.load(re_ptr + offs_m, mask=m_mask, other=0)
+
+        min_start = tl.min(tl.where(m_mask, row_starts, N), axis=0)
+        max_end = tl.max(tl.where(m_mask, row_ends, 0), axis=0)
+        if pid_n * BLOCK_N >= max_end or (pid_n + 1) * BLOCK_N <= min_start:
+            tl.store(
+                out_ptr
+                + offs_m[:, None].to(tl.int64) * so0
+                + offs_n[None, :].to(tl.int64) * so1,
+                tl.full([BLOCK_M, BLOCK_N], -float("inf"), tl.float32),
+                mask=m_mask[:, None] & n_mask[None, :],
+            )
+            return
+
+        offs_d = tl.arange(0, BLOCK_D)
+        d_mask = offs_d < HEAD_DIM
+        k_tile = tl.load(
+            k_ptr + offs_n[:, None].to(tl.int64) * sk0 + offs_d[None, :] * sk2,
+            mask=n_mask[:, None] & d_mask[None, :],
+            other=0.0,
+        )
+        k_t = tl.trans(k_tile)
+        acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+        for h in tl.static_range(HEADS):
+            q_h = tl.load(
+                q_ptr
+                + offs_m[:, None].to(tl.int64) * sq0
+                + h * sq1
+                + offs_d[None, :] * sq2,
+                mask=m_mask[:, None] & d_mask[None, :],
+                other=0.0,
+            )
+            s = tl.dot(q_h, k_t)
+            acc += tl.maximum(s, 0.0)
+        acc = acc * inv_scale
+        valid = (
+            m_mask[:, None]
+            & n_mask[None, :]
+            & (offs_n[None, :] >= row_starts[:, None])
+            & (offs_n[None, :] < row_ends[:, None])
+        )
+        acc = tl.where(valid, acc, -float("inf"))
+        tl.store(
+            out_ptr
+            + offs_m[:, None].to(tl.int64) * so0
+            + offs_n[None, :].to(tl.int64) * so1,
+            acc,
+            mask=m_mask[:, None] & n_mask[None, :],
+        )
 
     @triton.jit
     def _triton_qsa_mqa_decode_kernel(
@@ -829,6 +912,79 @@ if triton is not None:
             store_mask = valid_p & valid_pos
             tl.store(logits_ptr + b * sl0 + pos * sl1, reduced, mask=store_mask)
             p += NUM_CTAS_PER_ROW
+
+
+def triton_qsa_mqa_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    score_scale: Optional[float] = None,
+) -> torch.Tensor:
+    """Pure Triton BF16 packed variable-length prefill MQA kernel."""
+    if triton is None:
+        raise RuntimeError("Triton is unavailable")
+    _validate_q(q)
+    _validate_k(k)
+    if q.shape[-1] != k.shape[-1]:
+        raise ValueError("QSA query and key head dimensions must match")
+    m, heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    n = int(k.shape[0])
+    out = torch.empty((m, n), dtype=torch.float32, device=q.device)
+    if m == 0 or n == 0:
+        return out
+
+    scoring_dtype = _scoring_dtype(q, k)
+    q_kernel = q if q.dtype == scoring_dtype else q.to(scoring_dtype)
+    k_kernel = k if k.dtype == scoring_dtype else k.to(scoring_dtype)
+    rs = (
+        row_starts
+        if (
+            row_starts.device == q.device
+            and row_starts.dtype == torch.int32
+            and row_starts.is_contiguous()
+        )
+        else row_starts.to(device=q.device, dtype=torch.int32).contiguous()
+    )
+    re = (
+        row_ends
+        if (
+            row_ends.device == q.device
+            and row_ends.dtype == torch.int32
+            and row_ends.is_contiguous()
+        )
+        else row_ends.to(device=q.device, dtype=torch.int32).contiguous()
+    )
+    block_m = 64
+    block_n = 64
+    block_d = max(16, triton.next_power_of_2(head_dim))
+    inv_scale = 1.0 / float(score_scale or math.sqrt(head_dim))
+    grid = (triton.cdiv(m, block_m), triton.cdiv(n, block_n))
+    _triton_qsa_mqa_prefill_kernel[grid](
+        q_kernel,
+        k_kernel,
+        rs,
+        re,
+        out,
+        inv_scale,
+        m,
+        n,
+        q_kernel.stride(0),
+        q_kernel.stride(1),
+        q_kernel.stride(2),
+        k_kernel.stride(0),
+        k_kernel.stride(2),
+        out.stride(0),
+        out.stride(1),
+        HEADS=heads,
+        HEAD_DIM=head_dim,
+        BLOCK_D=block_d,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        num_warps=4,
+        num_stages=1,
+    )
+    return out
 
 
 def triton_qsa_mqa_decode(
@@ -965,4 +1121,5 @@ __all__ = [
     "torch_qsa_mqa_prefill",
     "torch_qsa_mqa_prefill_relative",
     "triton_qsa_mqa_decode",
+    "triton_qsa_mqa_prefill",
 ]
